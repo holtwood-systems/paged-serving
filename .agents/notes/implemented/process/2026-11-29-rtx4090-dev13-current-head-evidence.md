@@ -1,49 +1,32 @@
-# Agent Note: RTX 4090 当前 HEAD 的 DEV-13/14 serving A/B 证据
+# Agent Note: RTX 4090 当前 HEAD DEV-13/14 serving A/B 证据
 
 Status: implemented
 
 ## Problem
 
-tiny-llm 当前 HEAD（`cb92453`）的 batch decode 证据只有固定 B=8 的 FFI
-harness（batch/row 步延比 3.789×），而 DEV-13/14 的 serving 证据基于旧
-tiny-llm commit 且只在 RTX 5070 Ti 上。既不能从 FFI harness 外推 serving
-闭环收益，也不能跨 GPU/跨 commit 套用旧结论——批量 scatter、批量
-split-KV attention 与 small-M 融合都是在 DEV-13 之后合入的。
+既有 DEV-13/14 serving 证据只在 RTX 5070 Ti 且基于旧 tiny-llm commit，不能外推到
+当前 master（cb92453）或 RTX 4090；FFI harness 的 3.789× 步延比只是固定 B=8 静态
+证据，需要 closed-loop serving 闭环验证批量收益保留多少。
 
 ## Decision
 
-按修正后的测量契约（见 [DEV-13 serving A/B 显式环境与 provenance 测量契约](2026-11-29-dev13-measurement-contract-env.md)）
-在 RTX 4090 上执行完整四臂矩阵并原样归档：
-`benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/`。
+用修正后的测量契约（四臂显式 env、env -i 受控启动、staging 防污染、逐臂 provenance）
+在 RTX 4090 跑 closed c1/2/4/8 × work × 3 重复四臂矩阵，结果归档
+`benchmarks/serving/results/2026-11-29-RTX4090-current-dev13`。
 
-- 远程精确重建：tiny-llm `cb92453` 以 `CMAKE_CUDA_ARCHITECTURES=89`
-  + `BUILD_TESTS=OFF` 构建新静态库（spdlog 离线 FetchContent），
-  paged-serving `72f6c40` release 以 `TINY_LLM_DIR` 指向该构建链接。
-  远程 GitHub 直连不可用，用 git bundle 传输仓库、保留 commit provenance。
-- tokenizer 从 HF 官方仓库 revision `7ae55760` pin 下载
-  （sha256 `c0382117…`），与历史交叉核对值一致后才开测。
-- 结果（全部 100% 成功、零 429）：graph-batch/graph-scalar 吞吐
-  c1 0.996×、c2 1.402×、c4 1.635×、c8 1.883×；eager 域对照显示
-  c8 处 graph-batch ≈ eager-batch（−0.1%），批量 kernel 变大后
-  CUDA graph 的 launch 消除收益被稀释。
+核心结果：graph-batch/graph-scalar 吞吐 c2 1.402×、c4 1.635×、c8 1.883×，c1 持平；
+c8 graph-batch TPOT p50 较 scalar −70.6%；eager 域对照显示 c8 处 graph-batch ≈
+eager-batch，批量 kernel 变大后 CUDA graph launch 收益被稀释；48/48 run 100% 成功。
 
-## Rejected alternatives
+过程教训：测量机复用同一仓库时，结果包复制进仓库 results/ 会使 worktree dirty，
+阻断后续测量的 clean provenance 门禁；远程副本传回本地提交后即删除。
 
-- **只用最小两臂（graph-scalar/graph-batch）**：最快得到关键对比，但
-  缺少 eager 域对照就无法分离"批量收益"与"graph 收益"，机制解读会
-  退化为猜测；四臂增量成本只是 wall-clock，保留完整矩阵。
-- **复用远程陈旧构建产物**：`/root` 下存在旧 tiny-llm 目录，但静态库
-  commit 不可考；harness 复用旧二进制已在本项目造成过无效数据，必须
-  fresh clone + 精确重建。
-- **ncu/nsys kernel 归因**：远程 ncu 因 ERR_NVGPUCTRPERM 不可用且无
-  nsys；serving 证据优先，kernel 归因不阻塞测量（用户明示的优先级）。
+## Alternatives considered
 
-## Consequences
+- 复用 RTX 5070 Ti 旧证据做趋势外推：放弃，跨 GPU/跨 commit 无推断效力。
+- 只跑 graph 两臂：本次保留四臂，eager 两臂为 graph 收益归因提供对照基线。
 
-- 结论严格限定：Qwen2.5-0.5B Q4_K_M、work 数据集、RTX 4090、
-  closed-loop c1–c8、max_seqs=8；不外推生产 SLO/Poisson/其他模型/GPU。
-- 与 RTX 5070 Ti 旧结果只能做机制对照：旧 commit c8 仅 +24.8% 且 c2
-  回退，当前 HEAD c2 即 +40.2%——差异来自其间合入的批量优化，
-  不能归因于硬件（未做同 commit 跨 GPU 对照）。
-- FFI 3.789× 与 serving c8 1.883× 方向一致、幅度收窄符合预期
-  （serving 含 prefill/调度/采样/HTTP 等批量路径外开销）。
+## 结果与代价
+
+- 证据包 226 文件入库，report.md 严格限定结论边界，不外推生产 SLO/跨 GPU。
+- 代价：四臂 × 12 单元格测量约 70 分钟远程 GPU 时间。
