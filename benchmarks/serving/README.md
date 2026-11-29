@@ -22,6 +22,7 @@ benchmarks/serving/
 ├── audit_provenance.py    # 正式包 provenance 门禁（模型/后端/硬件/server log）
 ├── test_audit_provenance.py # provenance 门禁的正/负夹具
 ├── dev13_ab.sh            # batch decode A/B：显式环境 + 受控启动 + provenance
+├── dev13_summary.py       # dev13 结果根汇总：ab_summary.csv + Markdown 对比表
 ├── dev13_provenance.py    # dev13_ab.sh 的单臂 provenance 生成器
 ├── RESULT_REPORT_TEMPLATE.md # 人工结论、限制与复现命令模板
 └── results/<date>-<gpu>/  # 原始请求 + run summary + 环境/模型 metadata + 图表
