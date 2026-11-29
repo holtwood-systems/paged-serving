@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   逐序列状态，只把 `TLLM_SEQ_OK` 的序列写入 `ExecutionOutput`。
 
 ### Added
+- 2026-11-29 DEV-13/14 RTX 4090 argmax 修复后 serving 复测证据
+  （`benchmarks/serving/results/2026-11-29-RTX4090-argmax-fix-dev13`）：tiny-llm
+  `79aad62` graph 两臂 c1/2/4/8 closed-loop，c8 graph-batch TPOT p50 −3.5%、
+  c1 −6.5%，与 FFI 交替 A/B 预测一致；24/24 run 全部成功。
 - 2026-11-29 `dev13_summary.py`：DEV-13/14 结果根汇总工具入仓（ab_summary.csv
   与 Markdown 对比表），替代报告阶段的手工汇总。
 - 2026-11-29 DEV-13/14 RTX 4090 当前 HEAD serving A/B 证据：tiny-llm
