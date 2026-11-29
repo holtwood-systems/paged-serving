@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-29",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram": "24564 MiB",
+    "driver": "570.86.10"
+  },
+  "software": {
+    "cuda_toolkit": "Build cuda_12.8.r12.8/compiler.35404655_0"
+  },
+  "commits": {
+    "paged_serving": "72f6c4095bf4c0c24e3d4d58e51db1236f835773",
+    "tiny_llm": "cb92453f452f626513b0221fdbee0b1dee63525d",
+    "dirty": false,
+    "paged_serving_dirty": false,
+    "tiny_llm_dirty": false
+  },
+  "build": {
+    "profile": "release",
+    "cuda_archs": "89"
+  }
+}

@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   逐序列状态，只把 `TLLM_SEQ_OK` 的序列写入 `ExecutionOutput`。
 
 ### Added
+- 2026-11-29 DEV-13/14 RTX 4090 当前 HEAD serving A/B 证据：tiny-llm
+  `cb92453` + paged-serving 修正后测量契约的四臂 closed-loop 矩阵
+  （c1/2/4/8 × work × 3 重复）。graph-batch/graph-scalar 吞吐
+  c2 +40.2%、c4 +63.5%、c8 +88.3%，c1 持平（0.996×）；eager 域对照显示
+  c8 批量收益已覆盖 CUDA graph launch 收益。结论限于该模型/数据集/硬件/
+  并发矩阵，见 `benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/report.md`。
 - 2026-10-04 终态复用批次：真实后端越界后继续运行满四请求；prefill/decode 后
   各取消四请求并复用同一实例，检查独立取消分类、一次终态与逻辑 KV 精确归零。
   故意拦截释放通知的真实计算对照区分连续 KV 槽位耗尽与分页 KV 的探针盲区；
