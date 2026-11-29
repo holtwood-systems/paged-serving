@@ -15,12 +15,14 @@ benchmarks/serving/
 │       ├── gen_synth.py   # 三档合成分布生成器（固定种子）
 │       ├── smoke.jsonl    # 3 条冒烟 prompt
 │       └── {short,work,long}.jsonl   # gen_synth.py 产出
-├── run_sweep.sh           # 矩阵编排：dirty 检查 + 双层 metadata + loadgen
+├── run_sweep.sh           # 矩阵编排：dirty 检查 + 双层 metadata + 显式服务端环境 + loadgen
 ├── plots.py               # 语义校验后读取 summary，生成图表与 audit.json
 ├── validate_results.py    # 原始请求/summary/metadata 一致性与收敛诊断
 ├── test_validate_results.py # 标准库离线正/负夹具门禁
 ├── audit_provenance.py    # 正式包 provenance 门禁（模型/后端/硬件/server log）
 ├── test_audit_provenance.py # provenance 门禁的正/负夹具
+├── dev13_ab.sh            # batch decode A/B：显式环境 + 受控启动 + provenance
+├── dev13_provenance.py    # dev13_ab.sh 的单臂 provenance 生成器
 ├── RESULT_REPORT_TEMPLATE.md # 人工结论、限制与复现命令模板
 └── results/<date>-<gpu>/  # 原始请求 + run summary + 环境/模型 metadata + 图表
 ```
@@ -150,6 +152,25 @@ python3 plots.py results/<date>-<gpu>/ --out-dir /tmp/serving-reaudit
 退出 2；校验成功退出 0 只表示内部一致，不代表收敛、GPU correctness 或稳定 SLO。
 绘图在校验通过后才写产物，CSV 附带引擎 commit、模型 SHA、量化和收敛状态；
 `audit.json` 保留逐组合诊断。任一重复缺少 token 吞吐时，整个组合不平均已知子集。
+
+## DEV-13/14 batch decode A/B 驱动
+
+`dev13_ab.sh` 用同一台机器顺序重启服务器执行 eager/graph × scalar/batch
+四臂。所有臂都显式固定 `TLLM_BATCH_DECODE` 与 `TLLM_FFI_CUDA_GRAPHS`；
+服务器以 `env -i` 受控环境启动，显式环境同步写入每个 run 的
+`run_metadata.json`、单臂 `provenance.json` 和 `server.log`。CUDA arch
+默认从 `nvidia-smi compute_cap` 推导，也可用第四个位置参数覆盖。
+
+```bash
+# 默认四臂；RESULTS_ROOT 必须尚不存在，测量先在仓库外 staging 完成后再复制
+./dev13_ab.sh /abs/model.gguf /abs/tokenizer.json \
+    results/<date>-<gpu>-dev13 [89]
+# 只跑关键两臂
+ARMS="graph-scalar graph-batch" ./dev13_ab.sh ...
+```
+
+默认 dirty 检查拒绝未提交 worktree；`ALLOW_DIRTY=1` 只用于探索，生成包的
+provenance `status` 为 `unverified`，不能包装成正式证据。
 
 ## 结果索引
 

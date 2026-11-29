@@ -82,7 +82,8 @@ class ResultSemanticsTests(unittest.TestCase):
     def write_json(self, path, value):
         path.write_text(json.dumps(value) + "\n", encoding="utf-8")
 
-    def add_run(self, repeat=1, mode="closed", wall=2.0, records=None, load=2, current=False, engine="paged-serving"):
+    def add_run(self, repeat=1, mode="closed", wall=2.0, records=None, load=2, current=False,
+                engine="paged-serving", environment=None):
         records = deepcopy(fixture_records() if records is None else records)
         tag = f"c{load}" if mode == "closed" else f"rate{load}"
         path = self.root / f"{engine}_{mode}_{tag}_work_r{repeat}"
@@ -107,6 +108,8 @@ class ResultSemanticsTests(unittest.TestCase):
                       "backend_quant": "fixture-only", "tokenizer": None},
             "load": {key: config[key] for key in ("mode", "requests", "warmup_secs", "max_tokens", "concurrency", "rate", "arrival_seed")},
         }
+        if environment is not None:
+            metadata["environment"] = environment
         metadata["load"].update({"repeat": repeat, "dataset": "work"})
         self.save_run(path, records, summary, metadata)
         return path, records, summary, metadata
@@ -386,6 +389,26 @@ class ResultSemanticsTests(unittest.TestCase):
         meta["model"]["sha256"] = "d" * 64
         self.save_run(path, records, summary, meta)
         self.assert_rejected("incompatible_repeats")
+
+    def test_server_environment_is_part_of_repeat_signature(self):
+        env = {"TLLM_BATCH_DECODE": "0", "TLLM_FFI_CUDA_GRAPHS": "1"}
+        for repeat in (1, 2, 3):
+            self.add_run(repeat=repeat, environment=dict(env))
+        self.assertEqual(self.audit()["status"], "passed")
+
+    def test_repeats_cannot_mix_server_environment(self):
+        self.add_run(repeat=1, environment={"TLLM_BATCH_DECODE": "0"})
+        self.add_run(repeat=2, environment={"TLLM_BATCH_DECODE": "1"})
+        self.assert_rejected("incompatible_repeats")
+
+    def test_server_environment_types_are_validated(self):
+        path, records, summary, meta = self.add_run(environment={"TLLM_BATCH_DECODE": "0"})
+        for key, value in (("1BAD", "0"), ("TLLM_BATCH_DECODE", 0), ("TLLM_BATCH_DECODE", None)):
+            with self.subTest(key=key, value=value):
+                changed = deepcopy(meta)
+                changed["environment"] = {key: value}
+                self.save_run(path, records, summary, changed)
+                self.assert_rejected("invalid_type")
 
     def test_external_engine_repeats_cannot_mix_commits(self):
         self.add_run(engine="llama-server")

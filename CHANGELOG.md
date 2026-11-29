@@ -56,6 +56,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block pool + `max_seq_len`。
 
 ### Fixed
+- 2026-11-29 DEV-13/14 serving A/B 测量契约：四个臂显式固定
+  `TLLM_BATCH_DECODE` 与 `TLLM_FFI_CUDA_GRAPHS`，CUDA arch 改为自动检测或
+  参数化（不再硬编码 120）；服务器改用 `env -i` 受控环境启动，显式环境写入
+  `run_metadata.json`、单臂 `provenance.json` 与 `server.log`。
+  `run_sweep.sh` 新增可重复 `--server-env KEY=VALUE`，`validate_results.py`
+  将 `environment` 纳入同系列重复兼容性检查；`dev13_ab.sh` 先在仓库外
+  staging 测量再复制结果，避免中途产物污染 dirty provenance，并自动生成
+  单臂 provenance。该改动只修正测量契约，不产生性能结论。
 - 2026-11-08 stop 边界批次：stop 序列命中与 `max_tokens` 到达发生在同一
   step 时，`update_sequences` 已把请求移入 `completed_requests`，旧逻辑只在
   prefill/decode 中查找并静默失败——非流式泄漏 stop 文本且

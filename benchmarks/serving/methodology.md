@@ -123,6 +123,12 @@ results/<date>-<gpu-slug>/
 `run_metadata.json`；这样同一实验根目录可以安全容纳多个后端，根 metadata
 不会因第二次 sweep 被某个后端的 URL/模型覆盖。
 
+`run_sweep.sh --server-env KEY=VALUE`（可重复）把被测服务端的显式环境写入
+`run_metadata.json` 顶层 `environment` 对象；同一引擎/模式/数据集系列内
+该对象必须一致，否则 `validate_results.py` 按 `incompatible_repeats` 拒绝。
+历史结果没有该字段时表示当时未采集这项契约，校验器仅为兼容按空对象处理，
+不回填、也不把缺失解释成“环境已证明为空”。
+
 `run_metadata.json` 的 `model.sha256` 是本地模型文件的 SHA-256；正式报告缺少该值时，
 不得用“同名模型”或远程 revision 替代。远程模型须先固定到本地文件并记录文件哈希，
 再进入正式对照。

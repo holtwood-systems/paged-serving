@@ -251,6 +251,14 @@ def validate_run(run, root_metadata, formal, warnings):
     engine = mapping(field(meta, "engine", run), f"{run}.engine")
     model = mapping(field(meta, "model", run), f"{run}.model")
     load = mapping(field(meta, "load", run), f"{run}.load")
+    environment = meta.get("environment", {})
+    require(isinstance(environment, dict), "invalid_type", f"{run}.environment",
+            "environment 必须是 KEY=VALUE 对象")
+    for env_key, env_value in environment.items():
+        require(isinstance(env_key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_key) is not None,
+                "invalid_type", f"{run}.environment", "environment 键必须是合法环境变量名")
+        require(isinstance(env_value, str), "invalid_type", f"{run}.environment.{env_key}",
+                "environment 值必须是字符串")
     same(field(engine, "name", run), config["engine"], f"{run}.engine.name")
     text(field(engine, "commit", run), f"{run}.engine.commit")
     require(type(field(engine, "dirty", run)) is bool, "invalid_type", run, "engine.dirty 必须是 bool")
@@ -319,6 +327,8 @@ def validate_run(run, root_metadata, formal, warnings):
     signature.update({f"engine.{key}": engine[key] for key in ("commit", "dirty")})
     signature.update({f"model.{key}": model.get(key)
                       for key in ("path", "sha256", "backend_quant", "tokenizer")})
+    signature["environment"] = json.dumps(environment, ensure_ascii=False, sort_keys=True,
+                                          separators=(",", ":"))
     return {"path": run, "group": group, "repeat": repeat, "summary": summary, "signature": signature}
 
 

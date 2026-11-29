@@ -31,6 +31,7 @@
 #   --results-dir <dir>     指定实验根目录；默认 results/<date>-<gpu>
 #   --allow-dirty           放行 dirty worktree（metadata 记录 dirty:true）
 #   --tiny-llm-dir <dir>    tiny-llm 仓库目录（默认 ../../../tiny-llm）
+#   --server-env KEY=VALUE  被测服务端显式环境（可重复；写入 run_metadata.environment）
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -41,6 +42,7 @@ DATASETS="work" REQUESTS=64 WARMUP=30 MAX_TOKENS=128 REPEATS=3
 API_MODEL="paged-serving" TOKENIZER="" MODEL_PATH="" MODEL_SHA256="" BACKEND_QUANT="unspecified"
 ENGINE_DIR="../.." CUDA_ARCHS="unspecified" RESULTS_DIR=""
 ENGINE_DIR_SET=0 ALLOW_DIRTY=0 TINY_LLM_DIR="../../../tiny-llm"
+SERVER_ENV=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -65,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --results-dir) RESULTS_DIR="$2"; shift 2;;
     --allow-dirty) ALLOW_DIRTY=1; shift;;
     --tiny-llm-dir) TINY_LLM_DIR="$2"; shift 2;;
+    --server-env) SERVER_ENV+=("$2"); shift 2;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
@@ -74,6 +77,17 @@ done
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || { echo "--max-tokens 必须是正整数"; exit 2; }
 [[ "$WARMUP" =~ ^[0-9]+$ ]] || { echo "--warmup-secs 必须是非负整数"; exit 2; }
 [[ "$POISSON_SEED" =~ ^[0-9]+$ ]] || { echo "--poisson-seed 必须是非负整数"; exit 2; }
+declare -A SERVER_ENV_SEEN=()
+for pair in "${SERVER_ENV[@]}"; do
+  [[ "$pair" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || {
+    echo "--server-env 必须是 KEY=VALUE: $pair"; exit 2;
+  }
+  env_key="${pair%%=*}"
+  if [[ ${SERVER_ENV_SEEN[$env_key]+seen} ]]; then
+    echo "--server-env 重复键: $env_key"; exit 2
+  fi
+  SERVER_ENV_SEEN["$env_key"]=1
+done
 for mode in $MODES; do
   [[ "$mode" == "closed" || "$mode" == "poisson" ]] || {
     echo "--modes 只支持 closed / poisson"; exit 2;
@@ -190,15 +204,24 @@ run_one() { # $1=mode $2=param(并发或速率) $3=dataset $4=repeat
 
   python3 - "$dir/run_metadata.json" "$ENGINE" "$ENGINE_COMMIT" "$ENGINE_DIRTY" "$API_MODEL" \
     "$MODEL_PATH" "$MODEL_SHA256" "$BACKEND_QUANT" "$TOKENIZER" "$mode" "$param" "$ds" \
-    "$rep" "$REQUESTS" "$WARMUP" "$MAX_TOKENS" "$arrival_seed" <<'PY'
+    "$rep" "$REQUESTS" "$WARMUP" "$MAX_TOKENS" "$arrival_seed" \
+    "${#SERVER_ENV[@]}" "${SERVER_ENV[@]}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 (
     path, engine, commit, engine_dirty, api_model, model_path, model_sha256, quant, tokenizer, mode,
-    parameter, dataset, repeat, requests, warmup, max_tokens, arrival_seed,
-) = sys.argv[1:]
+    parameter, dataset, repeat, requests, warmup, max_tokens, arrival_seed, env_count,
+) = sys.argv[1:19]
+env_pairs = sys.argv[19:]
+if len(env_pairs) != int(env_count):
+    raise SystemExit("server env 参数个数不匹配")
+environment = {}
+for pair in env_pairs:
+    key, value = pair.split("=", 1)
+    environment[key] = value
+environment = dict(sorted(environment.items()))
 metadata = {
     "schema_version": 1,
     "engine": {
@@ -224,6 +247,7 @@ metadata = {
         "warmup_secs": int(warmup),
         "max_tokens": int(max_tokens),
     },
+    "environment": environment,
 }
 Path(path).write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
 PY
