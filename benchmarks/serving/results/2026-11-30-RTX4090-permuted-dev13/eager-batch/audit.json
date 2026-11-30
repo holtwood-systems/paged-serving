@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "root": "/tmp/dev13-ab.QGMJCR/eager-batch",
+  "formal": false,
+  "errors": [],
+  "warnings": [],
+  "groups": [
+    {
+      "key": [
+        "paged-serving",
+        "closed",
+        "c1",
+        "work"
+      ],
+      "repeats": [
+        1,
+        2,
+        3
+      ],
+      "metrics": {
+        "ttft_p95_ms": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 104.87252666666667,
+          "min": 103.068059,
+          "max": 107.833535,
+          "relative_range_pct": 4.544065210850575
+        },
+        "output_tokens_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 391.43885941687915,
+          "min": 391.1873679728397,
+          "max": 391.8107297684589,
+          "relative_range_pct": 0.15924882791345815
+        },
+        "successful_requests_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 3.0581160891943684,
+          "min": 3.05615131228781,
+          "max": 3.061021326316085,
+          "relative_range_pct": 0.15924882791345815
+        }
+      },
+      "provenance": {
+        "engine_commit": "794d6cb71df70f490d30dc3cab5599f9ac676502",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "backend_quant": "W8A16",
+        "arrival_schedule": null
+      }
+    },
+    {
+      "key": [
+        "paged-serving",
+        "closed",
+        "c2",
+        "work"
+      ],
+      "repeats": [
+        1,
+        2,
+        3
+      ],
+      "metrics": {
+        "ttft_p95_ms": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 223.127074,
+          "min": 218.704217,
+          "max": 225.52309100000002,
+          "relative_range_pct": 3.056049576484843
+        },
+        "output_tokens_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 578.5167668183507,
+          "min": 574.5355152197785,
+          "max": 583.9360890652534,
+          "relative_range_pct": 1.6249440612023995
+        },
+        "successful_requests_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 4.519662240768365,
+          "min": 4.48855871265452,
+          "max": 4.5620006958222925,
+          "relative_range_pct": 1.6249440612023995
+        }
+      },
+      "provenance": {
+        "engine_commit": "794d6cb71df70f490d30dc3cab5599f9ac676502",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "backend_quant": "W8A16",
+        "arrival_schedule": null
+      }
+    },
+    {
+      "key": [
+        "paged-serving",
+        "closed",
+        "c4",
+        "work"
+      ],
+      "repeats": [
+        1,
+        2,
+        3
+      ],
+      "metrics": {
+        "ttft_p95_ms": {
+          "status": "non_converged",
+          "samples": 3,
+          "mean": 427.08767700000004,
+          "min": 395.25048499999997,
+          "max": 471.422024,
+          "relative_range_pct": 17.835105787891894
+        },
+        "output_tokens_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 754.64305051046,
+          "min": 747.8215243990338,
+          "max": 763.4970311998113,
+          "relative_range_pct": 2.077208130410024
+        },
+        "successful_requests_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 5.895648832112968,
+          "min": 5.842355659367452,
+          "max": 5.964820556248526,
+          "relative_range_pct": 2.077208130410024
+        }
+      },
+      "provenance": {
+        "engine_commit": "794d6cb71df70f490d30dc3cab5599f9ac676502",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "backend_quant": "W8A16",
+        "arrival_schedule": null
+      }
+    },
+    {
+      "key": [
+        "paged-serving",
+        "closed",
+        "c8",
+        "work"
+      ],
+      "repeats": [
+        1,
+        2,
+        3
+      ],
+      "metrics": {
+        "ttft_p95_ms": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 851.6415783333332,
+          "min": 827.57675,
+          "max": 873.270571,
+          "relative_range_pct": 5.365381653796554
+        },
+        "output_tokens_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 820.6313734968396,
+          "min": 806.7215398205059,
+          "max": 837.565112490257,
+          "relative_range_pct": 3.758517364297416
+        },
+        "successful_requests_per_second": {
+          "status": "converged",
+          "samples": 3,
+          "mean": 6.4111826054440595,
+          "min": 6.302512029847702,
+          "max": 6.543477441330133,
+          "relative_range_pct": 3.758517364297416
+        }
+      },
+      "provenance": {
+        "engine_commit": "794d6cb71df70f490d30dc3cab5599f9ac676502",
+        "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "backend_quant": "W8A16",
+        "arrival_schedule": null
+      }
+    }
+  ],
+  "convergence_rule": {
+    "statistic": "(max-min)/mean",
+    "threshold_pct": 10,
+    "minimum_repeats": 3
+  },
+  "runs": {
+    "discovered": 12,
+    "validated": 12
+  },
+  "status": "passed"
+}

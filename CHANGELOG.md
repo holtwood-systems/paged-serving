@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   逐序列状态，只把 `TLLM_SEQ_OK` 的序列写入 `ExecutionOutput`。
 
 ### Added
+- 2026-11-30：RTX 4090 permuted vec4 serving 复测证据包（tiny-llm 37ccdd8 两轮 w8a16 GEMM 优化 vs baseline 8766e49）：graph-batch 吞吐 c1 +18.3%、c2 +10.3%、c4 +16.1%、c8 +4.9%，TPOT p50 c1 −20.9%、c4 −26.7%、c8 −10.6%，与 FFI 静态预测方向幅度一致；48/48 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md`。
+
 - 2026-11-29 DEV-13/14 RTX 4090 argmax 修复后 serving 复测证据
   （`benchmarks/serving/results/2026-11-29-RTX4090-argmax-fix-dev13`）：tiny-llm
   `79aad62` graph 两臂 c1/2/4/8 closed-loop，c8 graph-batch TPOT p50 −3.5%、
