@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   逐序列状态，只把 `TLLM_SEQ_OK` 的序列写入 `ExecutionOutput`。
 
 ### Added
-- 2026-12-01：RTX 4090 attention K-row vec8 serving 配对证据包（tiny-llm `eea295c` vs 直接父提交 `b16ccfd`，graph-batch closed c1/2/4/8）：TPOT p50 c1–c8 −1.7%至−2.9%，output throughput c1–c4 +1.3%至+1.4%；c8 throughput 受 TTFT/排队波动影响未分辨。24/24 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md`。
+- 2026-12-01：RTX 4090 attention K-row vec8 serving 配对证据包（tiny-llm `eea295c` vs 直接父提交 `b16ccfd`，graph-batch closed c1/2/4/8）：TPOT p50 c1–c8 −1.7%至−2.9%，output throughput c1–c4 +1.3%至+1.4%；c8 throughput 受 TTFT/排队波动影响未分辨；vec8→base→vec8 前后夹逼下 TPOT 复现稳定。24/24 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md`。
 - 2026-11-30：RTX 4090 permuted vec4 serving 复测证据包（tiny-llm 37ccdd8 两轮 w8a16 GEMM 优化 vs baseline 8766e49）：graph-batch 吞吐 c1 +18.3%、c2 +10.3%、c4 +16.1%、c8 +4.9%，TPOT p50 c1 −20.9%、c4 −26.7%、c8 −10.6%，与 FFI 静态预测方向幅度一致；48/48 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md`。
 
 - 2026-11-29 DEV-13/14 RTX 4090 argmax 修复后 serving 复测证据

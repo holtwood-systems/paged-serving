@@ -40,6 +40,20 @@
 
 24/24 run 全部成功，completion token coverage 64/64，errors 为空。
 
+## vec8 前后夹逼复现性
+
+测量顺序实际形成 **vec8 → base → vec8**  bracket：第一轮四臂 vec8
+graph-batch 在 base 配对臂之前完成， paired vec8-r1 在 base 之后完成。
+两次 vec8 的 TPOT p50 中位数几乎重合（c1 1.544659 vs 1.543654ms；
+c2 1.660249 vs 1.654050ms；c4 2.033334 vs 2.030560ms；c8 3.259770 vs
+3.271431ms，最大偏差约 0.4%），而 base 在同一位置为 1.570884 / 1.697750 /
+2.090928 / 3.355937ms。这个 bracket 强化了“decode TPOT 改善来自 vec8”
+的因果解释：它不太像单向时间漂移或一次性的热状态巧合。
+
+相反，两次 vec8 的 c8 throughput 中位数分别为 855.081 与 827.283 tok/s，
+离散约 3.3%，与 base 的 851.775 tok/s 重叠/交错；这进一步说明 c8
+throughput 当前主要受系统噪声支配，不能给出可靠因果方向。
+
 ## c8 throughput 为什么不作为负因果结论
 
 c8 的 TPOT 仍稳定下降 2.52%，但 output throughput 下降 2.88%。两者不矛盾：

@@ -38,7 +38,10 @@ decode kernel。该选择的原因是 vec8 不改变 prefill、调度、HTTP 或
 output throughput c1 +1.25%、c2 +1.38%、c4 +1.30%，c8 −2.88%但伴随
 TTFT 反向波动，标记为未分辨/噪声支配。24/24 run 全部成功零错误。
 结论是 serving 级小幅正收益成立，幅度远小于孤立 attention kernel，
-不能写成大幅端到端加速。
+不能写成大幅端到端加速。vec8 → base → vec8 的测量顺序还形成前后夹逼：
+两次 vec8 TPOT 中位数最大偏差约 0.4%，而 base TPOT 一致更慢，增强了
+因果解释；同一 bracket 下 c8 throughput 两次 vec8 离散约 3.3%，支持把
+该指标标记为噪声支配。
 
 代价是两轮 graph-batch 矩阵约 20 分钟远程 GPU 时间；测量仍是顺序整臂
 而非逐 repeat 交织。c8 throughput 若要更强结论，需要更多交替重复或
