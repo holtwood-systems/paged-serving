@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "config": {
+    "engine": "paged-serving",
+    "mode": "closed",
+    "base_url": "http://127.0.0.1:3111",
+    "model": "paged-serving",
+    "dataset": "datasets/synth/work.jsonl",
+    "requests": 64,
+    "concurrency": 1,
+    "rate": null,
+    "arrival_seed": null,
+    "arrival_schedule": null,
+    "max_tokens": 128,
+    "warmup_secs": 30,
+    "timeout_secs": 120,
+    "tokenizer": "/root/tokenizer-qwen2.5-0.5b-instruct.json"
+  },
+  "measurement_wall_secs": 21.208758893,
+  "requests": {
+    "total": 64,
+    "success": 64,
+    "failed": 0,
+    "success_rate_pct": 100.0
+  },
+  "ttft_ms": {
+    "samples": 64,
+    "p50": 95.72708,
+    "p95": 106.79544100000001,
+    "p99": 115.544491
+  },
+  "inter_chunk_latency_ms": {
+    "samples": 8128,
+    "p50": 1.7761719999999999,
+    "p95": 1.867142,
+    "p99": 2.17264
+  },
+  "itl_ms": null,
+  "tpot_ms": {
+    "samples": 64,
+    "p50": 1.8375604094488187,
+    "p95": 1.8467913149606296,
+    "p99": 1.8510537007874017
+  },
+  "completion_tokens": {
+    "known_requests": 64,
+    "successful_requests": 64,
+    "coverage_pct": 100.0,
+    "total": 8192,
+    "source_counts": {
+      "usage": 64
+    }
+  },
+  "throughput": {
+    "output_tokens_per_second": 386.25551081651406,
+    "successful_requests_per_second": 3.017621178254016
+  },
+  "errors": {}
+}

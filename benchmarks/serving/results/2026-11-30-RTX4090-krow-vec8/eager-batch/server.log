@@ -1,0 +1,27 @@
+# dev13_ab arm=eager-batch
+# started_utc=2026-12-01T00:16:59Z
+# cuda_archs=89
+# launch: env -i PATH=/opt/conda/bin:/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PAGED_SERVING_TINY_LLM_MAX_SEQS=8 TLLM_FFI_CUDA_GRAPHS=0 TLLM_BATCH_DECODE=1 /root/holtwood-work/paged-serving/target/release/paged-serving --serve --backend tiny-llm --model-path /root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 3111 --tokenizer /root/tokenizer-qwen2.5-0.5b-instruct.json
+Paged-Serving
+===========
+Configuration:
+  Block size: 16
+  Max blocks: 1024
+  Max batch size: 32
+  Max sequences: 256
+
+[2026-12-01 00:17:00.075] [info] [728294] Parsing GGUF file: /root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+[2026-12-01 00:17:00.075] [info] [728294] GGUF header: version=3, tensors=291, metadata_entries=26
+[2026-12-01 00:17:00.125] [info] [728294] GGUF parsing complete. Data offset: 5947744
+[2026-12-01 00:17:00.125] [info] [728294] Extracted model config: hidden_dim=896, num_layers=24, num_heads=14, num_kv_heads=2, vocab_size=151936
+[2026-12-01 00:17:00.125] [info] [728294] Loading GGUF model from: /root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+[2026-12-01 00:17:00.125] [info] [728294] Parsing GGUF file: /root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+[2026-12-01 00:17:00.125] [info] [728294] GGUF header: version=3, tensors=291, metadata_entries=26
+[2026-12-01 00:17:00.176] [info] [728294] GGUF parsing complete. Data offset: 5947744
+[2026-12-01 00:17:00.176] [info] [728294] Extracted model config: hidden_dim=896, num_layers=24, num_heads=14, num_kv_heads=2, vocab_size=151936
+[2026-12-01 00:17:00.176] [info] [728294] Model config: hidden_dim=896, num_layers=24, vocab_size=151936
+Engine ready: backend=TinyLlm, model_path=Some("/root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"), tokenizer=HuggingFace
+
+Server mode: 127.0.0.1:3111
+Model name: paged-serving
+Backend: TinyLlm

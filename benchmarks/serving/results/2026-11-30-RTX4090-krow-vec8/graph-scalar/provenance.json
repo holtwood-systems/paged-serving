@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "status": "valid",
+  "engine": {
+    "name": "paged-serving",
+    "commit": "d47e14d3d71a679b5d5f68cc97eec9d8e2079180"
+  },
+  "backend": {
+    "name": "tiny-llm",
+    "commit": "eea295c3cec9caa375bdd20c1e757985729b8c84"
+  },
+  "model": {
+    "path": "/root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+    "bytes": 491400032,
+    "architecture": "qwen2",
+    "num_layers": 24,
+    "hidden_dim": 896,
+    "num_heads": 14,
+    "num_kv_heads": 2,
+    "head_dim": 64,
+    "vocab_size": 151936,
+    "backend_quant": "W8A16"
+  },
+  "tokenizer": {
+    "kind": "huggingface",
+    "path": "/root/tokenizer-qwen2.5-0.5b-instruct.json",
+    "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+    "bytes": 7031645
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "driver": "570.86.10",
+    "cuda": "12.8.61"
+  },
+  "command": [
+    "/root/holtwood-work/paged-serving/target/release/paged-serving",
+    "--serve",
+    "--backend",
+    "tiny-llm",
+    "--model-path",
+    "/root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "--port",
+    "3111",
+    "--tokenizer",
+    "/root/tokenizer-qwen2.5-0.5b-instruct.json"
+  ],
+  "server_log": "server.log",
+  "load": {
+    "ready_after_s": 17.0,
+    "observed_gpu_mem_mib": 3573
+  },
+  "environment": {
+    "PAGED_SERVING_TINY_LLM_MAX_SEQS": "8",
+    "TLLM_BATCH_DECODE": "0",
+    "TLLM_FFI_CUDA_GRAPHS": "1"
+  },
+  "build": {
+    "cuda_archs": "89"
+  },
+  "notes": "DEV-13/14 graph-scalar 臂；服务器以 env -i 受控环境启动，仅 environment 中列出的实验变量被显式设置。cuda_archs=89。"
+}
