@@ -36,6 +36,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo check --locked --all-targets
       - run: cargo test --locked
+      - run: cargo test --locked --features loadgen --bin loadgen
+      - run: cargo test --locked --features loadgen --test loadgen_cli
 
   check:
     runs-on: ubuntu-latest
@@ -53,9 +55,11 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features loadgen -- -D warnings
       - run: cargo build --locked --verbose
       - run: cargo test --locked --verbose
+      - run: cargo test --locked --features loadgen --bin loadgen --verbose
+      - run: cargo test --locked --features loadgen --test loadgen_cli --verbose
       - name: 真实 tokenizer 缺少输入必须失败
         run: |
           export PSERV_TOKENIZER_JSON=/unavailable/tokenizer.json

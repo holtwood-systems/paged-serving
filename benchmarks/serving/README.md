@@ -34,7 +34,7 @@ benchmarks/serving/
 ## CLI 回归验证
 
 ```bash
-cargo test --locked --test loadgen_cli
+cargo test --locked --features loadgen --test loadgen_cli
 ```
 
 测试启动真实 loadgen 子进程和本地 TCP/SSE 夹具服务器，联合核对 CLI 参数、warmup、
@@ -100,7 +100,7 @@ python3 benchmarks/serving/audit_provenance.py --expect-valid --check-files <res
 
 ```bash
 # 0. 构建（仓库根目录）
-cargo build --locked --release --bin loadgen
+cargo build --locked --release --features loadgen --bin loadgen
 # 真实后端服务（CPU 参考后端可直接 --serve）
 TINY_LLM_DIR=../tiny-llm/build cargo build --locked --release --features tiny-llm
 

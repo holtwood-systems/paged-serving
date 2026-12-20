@@ -59,6 +59,11 @@ loadgen = ["dep:reqwest"]
 # 需先完成 tiny_llm_ffi 模块文档列出的接入前置条件（真实模型端到端验证 + 导出 C ABI）。
 tiny-llm = []
 
+[[test]]
+name = "loadgen_cli"
+path = "tests/loadgen_cli.rs"
+required-features = ["loadgen"]
+
 [[bin]]
 name = "paged-serving"
 path = "src/main.rs"

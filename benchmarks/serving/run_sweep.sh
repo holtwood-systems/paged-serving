@@ -176,7 +176,7 @@ echo "metadata -> $OUTDIR/metadata.json"
 # ---------- loadgen 二进制 ----------
 LOADGEN="../../target/release/loadgen"
 echo "构建当前 HEAD 的 loadgen release 二进制…"
-(cd ../.. && cargo build --locked --release --bin loadgen)
+(cd ../.. && cargo build --locked --release --features loadgen --bin loadgen)
 
 # ---------- 矩阵执行 ----------
 run_one() { # $1=mode $2=param(并发或速率) $3=dataset $4=repeat
