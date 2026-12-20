@@ -24,14 +24,16 @@ tokenizers = "0.21.4"
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 async-stream = "0.3"
-# loadgen 压测客户端依赖（src/bin/loadgen.rs）：
-# rustls 避免对系统 OpenSSL 的依赖，保证 WSL/CI 可复现。
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# loadgen 压测客户端依赖（src/bin/loadgen.rs），经 `loadgen` feature 可选引入，
+# 不进入默认 serving 构建。rustls 避免对系统 OpenSSL 的依赖，保证 WSL/CI 可复现。
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"], optional = true }
 futures-util = "0.3"
 rand = "0.8"
 
 [dev-dependencies]
 paged-serving = { path = ".", features = ["test-utils"] }
+# 集成测试的 HTTP 客户端（tests/ 使用），仅测试构建可见。
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 proptest = "1.11"
 criterion = { version = "0.8", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }
@@ -50,6 +52,9 @@ default = []
 # 暴露 src/test_utils.rs 中的测试辅助代码，供集成测试与 bench 使用。
 # 经由本 crate 的 dev-dependencies 启用，不会进入正常发布构建。
 test-utils = []
+# 构建 loadgen 压测工具（src/bin/loadgen.rs）及其 reqwest 依赖闭包。
+# 默认 serving 构建不包含；`cargo build --features loadgen` 或 `--all-features` 启用。
+loadgen = ["dep:reqwest"]
 # 链接 tiny-llm（C++/CUDA）静态库并启用其 C ABI 符号。
 # 需先完成 tiny_llm_ffi 模块文档列出的接入前置条件（真实模型端到端验证 + 导出 C ABI）。
 tiny-llm = []
@@ -57,6 +62,11 @@ tiny-llm = []
 [[bin]]
 name = "paged-serving"
 path = "src/main.rs"
+
+[[bin]]
+name = "loadgen"
+path = "src/bin/loadgen.rs"
+required-features = ["loadgen"]
 
 [lib]
 name = "paged_serving"
