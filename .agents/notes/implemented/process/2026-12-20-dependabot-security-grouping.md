@@ -23,8 +23,10 @@ security fix PRs” 提示，形态更像旧 version-updates 队列的残留；�
    单一分组，让同生态可用安全修复合并为一个分组 PR。
 4. `schedule.interval` 采用 monthly；由于 version updates 已禁用，它
    不是噪音来源，只是 Dependabot 配置必填项与将来重访时的低频率默认值。
-5. 既有 `rustls` PR 不因为本配置自动获得“安全修复”属性；后续批处理时
-   按普通依赖更新单独判断合并或关闭，不把它混入安全更新口径。
+5. 既有 `rustls` PR 正文缺少 “automated security fix PRs” 提示，不能只凭
+   PR 形态归类；以 Dependabot alert 为准。批处理时手工提升到 0.23.49
+   后，4 个 rustls alert（2 medium、2 low）全部转为 fixed，因此该 PR
+   实际被安全修复 commit 吸收并关闭，而不是按普通版本更新合并。
 
 ## Alternatives considered
 
@@ -46,7 +48,8 @@ security fix PRs” 提示，形态更像旧 version-updates 队列的残留；�
 - **代价**：分组 PR 的 blast radius 比单依赖 PR 大；若分组内一个依赖
   破坏构建，整组需要拆分或逐案处理。
 - **已知上限**：`open-pull-requests-limit: 0` 不自动关闭既有 version
-  update PR；`rustls` 仍需要一次明确的人工批处理决定。
+  update PR；本次 `rustls` 已由人工安全修复 commit 吸收，但未来若再出现
+  配置落地前生成的旧 PR，仍需逐个明确批处理。
 - **重访条件**：分组安全 PR 长期红、Rust 安全修复延迟不可接受，或项目
   重新进入活跃维护期时，重访是否恢复 targeted/monthly version updates。
 
@@ -57,4 +60,7 @@ security fix PRs” 提示，形态更像旧 version-updates 队列的残留；�
 - `npm run verify-notes` 通过。
 - 现有 PR 证据：`gh pr view 26 -R holtwood-systems/paged-serving`
   显示 `rustls` 0.23.43→0.23.49，正文无 “automated security fix PRs”
-  安全修复提示。
+  安全修复提示；这证明 PR 形态不足以判定性质。
+- alert 证据：`gh api /repos/holtwood-systems/paged-serving/dependabot/alerts`
+  中 4 个 `rustls` alert 在手工更新 0.23.49 推送后均为 `fixed`，fixed_at
+  均为 2026-12-20T13:26:16Z，严重度为 2 medium、2 low。
