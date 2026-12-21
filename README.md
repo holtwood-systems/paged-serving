@@ -97,9 +97,11 @@ cargo test --locked --features tiny-llm \
 
 ## 评测证据
 
-所有 serving 结果都以结果包形式归档，入口页不逐项铺开。当前最值得看的两份是：
+所有 serving 结果都以结果包形式归档，入口页不逐项铺开。当前最值得看的几份是：
 
-- [RTX 4090 独占环境 closed-loop 矩阵](benchmarks/serving/results/2026-11-05-RTX4090-exclusive-gpu/report.md)：c1–c8 全部通过收敛检查，聚合吞吐约 285–302 tok/s。
+- [RTX 4090 batch decode 四臂矩阵](benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/report.md)：graph-batch 相对强基线 graph-scalar 吞吐 c2 +40.2%、c4 +63.5%、c8 +88.3%，c1 持平；48/48 run 成功且零 429。
+- [RTX 4090 permuted vec4 复测](benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md)：W8A16 布局优化在 serving 闭环中继续提升吞吐/TPOT，幅度与 FFI 静态证据一致。
+- [RTX 4090 attention K-row vec8 配对验证](benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md)：decode TPOT p50 在 c1–c8 下降 1.7%–2.9%；c8 吞吐噪声被明确标为未分辨，而不是包装成回归或收益。
 - [故障注入结果](tests/evidence/2026-11-06-fault-injection/README.md)：覆盖并发 flood、SSE 中途断开、慢消费者和混合流量；曾抓出调度器并发上限与后端容量未联动的问题。
 
 结果索引和审计规则见 [`BENCHMARKS.md`](BENCHMARKS.md)。这些数字只适用于对应模型、硬件、commit 和负载，不代表通用容量。
@@ -108,7 +110,7 @@ cargo test --locked --features tiny-llm \
 
 - 没有抢占：不支持 vLLM 式 swap / preempt-resume。
 - 没有 chunked prefill 和 prefix caching。
-- tiny-llm 的 Transformer layer forward 仍按序列推进；当前是控制面 continuous batching，不是 fused compute batch。
+- tiny-llm 已在受限 decode-only 集合内执行行批量前向：策略 1、`logprobs_k == 0` 且通过校验的 decode-only 行数为 {2,4,8} 时，层主体投影按 batch 合并；当前 FFI 固定行 stride 视图下 K/V scatter 与默认 direct+split-KV attention 也按行合并。prefill、logprobs、策略 2 调用、其他行数仍回退逐序列；非默认 attention 模式只使 attention 逐行执行。因此，控制面 continuous batching 仍不等于完整 ragged batch layer compute。
 - CPU reference 后端只用于验证调度和协议，不能产生真实吞吐结论。
 - HTTP 取消发生在同步 backend step 返回后，不等价于 kernel 抢占。
 

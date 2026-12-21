@@ -58,9 +58,12 @@
   模型 SHA-256、固定 Poisson seed 与逐请求记录；closed-loop 全部成功，Poisson 0.64 / 1.28
   req/s 分别有 9 / 74 个 429。c1/c4 通过 TTFT p95 与吞吐的 10% 重复波动检查，c2/c8 与
   Poisson 的未收敛结果保留在报告中；没有跨版本速度归因。
-- [ ] tiny-llm 融合 batch compute——当前 `tinyllm_step` 的 Transformer layer forward 仍
-  逐序列执行；下一步是 ragged batch workspace、逐 token oracle 与逐层 batch compute，
-  然后在干净提交上重采 serving 矩阵，才可讨论 continuous batching 的吞吐归因。
+- [x] tiny-llm decode 行批量前向与 serving 复采——策略 1、`logprobs_k == 0`
+  且通过校验的 decode-only 行数为 {2,4,8} 时，层主体投影按 batch 合并；当前 FFI
+  固定行 stride 视图下 K/V scatter 与默认 direct+split-KV attention 也按行合并，
+  graph 开启时按 B 分桶；RTX 4090 closed-loop 四臂对照中 graph-batch/graph-scalar
+  吞吐 c2 +40.2%、c4 +63.5%、c8 +88.3%。这不是通用 ragged prefill；prefill、
+  logprobs、策略 2 调用或其他行数仍逐序列，非默认 attention 模式只使 attention 逐行执行。
 
 ## 阶段 1：巩固（低成本，面试前做一次）
 
@@ -102,6 +105,12 @@
       权重读取带宽理论下限、缺 provenance 与模型身份证据）；包内
       78 tok→5 blocks 与 TTFT/TPOT/吞吐观测均不作数。审计目录与重跑条件保留
       ([AUDIT.md](tests/evidence/2026-11-06-7b-serving/AUDIT.md))
+- [x] 2026-11-29～12-01：batch decode 后续证据链完成闭环——四臂对照、
+      permuted vec4 复测和 attention K-row vec8 配对验证均归档；最新结论限定于
+      RTX 4090、Qwen2.5-0.5B、closed-loop work 数据集，未覆盖 Poisson 到达或生产 SLO
+      （[四臂](benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/report.md)、
+      [permuted](benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md)、
+      [vec8](benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md)）
 - [ ] paged-serving / llama-server / vLLM 三后端结果绑定 commit、模型与量化口径
 - [ ] 7B 单流 TPOT 异常定位（per-step kernel 计时 / FFI step 探针），再决定是否重采矩阵
 - [ ] `/readyz` 在权重后台加载期间即返回 200 的预热期竞态（7B 包记录：加载完成才
@@ -121,5 +130,5 @@
 
 跨仓工作指向：
 
-- tiny-llm：paged decode 直接读 pool、分页路径接 CUDA Graphs（Phase 4 候选）
+- tiny-llm：在现有受限 decode batch 之外评估更长上下文、动态行数和 profiler 分解；direct paged decode、split-KV 与分页 CUDA Graphs 已是当前实现，不再作为候选重写
 - 上游：把调度练习转化为 vLLM / SGLang 小 PR（选项 B）

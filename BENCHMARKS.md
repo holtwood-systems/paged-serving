@@ -10,6 +10,9 @@
 
 | 日期 | 环境 | 模型 | 关键结果 | 结果包 |
 |---|---|---|---|---|
+| 2026-11-30—12-01 | RTX 4090 | 0.5B Q4_K_M→W8A16 | attention K-row vec8 双二进制配对：decode TPOT p50 c1–c8 下降 1.7%–2.9%，c1–c4 吞吐约 +1.3%–1.4%；c8 吞吐受 TTFT/排队噪声支配，标为未分辨；24/24 run 成功 | [`results/2026-11-30-RTX4090-krow-vec8/`](benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md) |
+| 2026-11-30 | RTX 4090 | 0.5B Q4_K_M→W8A16 | permuted vec4 GEMM 复测：graph-batch 吞吐 c1 431.4 / c4 787.4 / c8 837.2 tok/s；相对前一日 baseline c1 +18.3%、c4 +16.1%、c8 +4.9%，48/48 run 成功 | [`results/2026-11-30-RTX4090-permuted-dev13/`](benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md) |
+| 2026-11-29 | RTX 4090 | 0.5B Q4_K_M→W8A16 | batch decode 四臂对照：graph-batch/graph-scalar 吞吐 c2 +40.2%、c4 +63.5%、c8 +88.3%，c1 持平；48/48 run 成功零 429 | [`results/2026-11-29-RTX4090-current-dev13/`](benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/report.md) |
 | 2026-11-05 | RTX 4090 独占 | 0.5B Q4_K_M→W8A16 | closed c1–c8 全过 10% 收敛门：吞吐 284.8→302.3 tok/s、TPOT 2.63→20.38 ms、TTFT p95 124.5→876.6 ms；768/768 成功 | [`results/2026-11-05-RTX4090-exclusive-gpu/`](benchmarks/serving/results/2026-11-05-RTX4090-exclusive-gpu/report.md) |
 | 2026-11-05 | RTX 4090（共享，外部租户占卡） | 同上、同二进制同种子 | c1/c4/c8 未收敛；c8 TPOT 63.2 ms（干扰放大约 3×）、吞吐均值 188.9 tok/s | [`results/2026-11-05-NVIDIA-GeForce-RTX-4090/`](benchmarks/serving/results/2026-11-05-NVIDIA-GeForce-RTX-4090/) |
 | 2026-11-06 | RTX 4090（0.5B） | 0.5B Q4_K_M→W8A16 | 故障注入 5/5：flood 64 并发 → 200×8+429×56 零 5xx；SSE RST / 慢消费者 / 泊松混合流量资源回零 | [`tests/evidence/2026-11-06-fault-injection/`](tests/evidence/2026-11-06-fault-injection/README.md) |
@@ -55,7 +58,6 @@ python3 benchmarks/serving/audit_provenance.py --expect-valid <results-dir>
 |---|---|---|
 | vLLM 0.10.2 + Qwen2.5-32B-AWQ 消融矩阵（CUDA Graph / prefix caching / chunked prefill / FP8 KV / TP2） | **实验进行中**，数据未出 | 表格与结论留空；跑完并审计后回填，绑定 commit / 模型 SHA / 硬件 / 负载参数 |
 | paged-serving ↔ llama-server ↔ vLLM 同负载三后端对照 | 计划中（见 ROADMAP 阶段 3） | 未开始 |
-| tiny-llm 融合 batch decode（逐层 batch compute）后重采矩阵 | 计划中（见 ROADMAP P2） | 当前架构仍是逐序列 layer forward，已有数字不能表述为 fused compute batch 的收益 |
 
 ## 已知边界（引用数字前必读）
 
@@ -66,5 +68,6 @@ python3 benchmarks/serving/audit_provenance.py --expect-valid <results-dir>
   正式包 2.63 ms/token 几乎重合；包内缺 provenance/server log。不得引用其
   TPOT/吞吐；详见 [AUDIT.md](tests/evidence/2026-11-06-7b-serving/AUDIT.md)。
 - 跨硬件（3060 ↔ 4090）、跨量化（Q4_K_M 源 ↔ W8A16 运行时）不作同口径比较。
-- 聚合吞吐在 c1 已接近饱和（逐序列 layer forward 架构的直接表现），不能解读为
-  continuous batching 的扩展能力。
+- 2026-11-05 的 c1 吞吐平台属于 batch decode 前的 scalar 代码代际；2026-11-29 以后的
+  batch/direct/split-KV 证据来自新代码代际。两者可用于机制对照，但不能拼接成一条无条件的
+  优化曲线；当前批量收益仍限于已归档的 closed-loop、单模型、单硬件和 work 数据集。
