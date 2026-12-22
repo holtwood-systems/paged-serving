@@ -2,8 +2,8 @@
 
 对真实运行服务施加客户端侧网络故障，用 `/metrics` 断言资源恢复与
 契约行为。工具：`tests/fault_injection/inject.py`（Python 标准库）。
-证据：`inject-20261106T021514Z.json`（逐实验 before/after 指标快照 +
-断言明细）。
+证据：`inject-20261106T025144Z.json`（逐实验 before/after 指标快照 +
+断言明细；文件名时间戳与 JSON 内 `started_at_utc` 一致）。
 
 ## 环境
 
