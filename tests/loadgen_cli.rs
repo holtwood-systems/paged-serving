@@ -447,3 +447,28 @@ async fn malformed_completion_cli_records_failures_without_success_metrics() {
     assert!(summary["throughput"]["output_tokens_per_second"].is_null());
     assert_eq!(server.received.load(Ordering::Relaxed), 6);
 }
+
+#[test]
+fn kv_sample_interval_zero_exits_with_code_2() {
+    let output = TestOutput::new();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loadgen"));
+    cmd.args([
+        "--base-url",
+        "http://127.0.0.1:1",
+        "--dataset",
+        output.0.join("dataset.jsonl").to_str().unwrap(),
+        "--requests",
+        "1",
+        "--kv-metric-name",
+        "paged_engine_kv_utilization",
+        "--kv-sample-interval-ms",
+        "0",
+    ]);
+    let res = bounded_output(cmd);
+    assert_eq!(res.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("--kv-sample-interval-ms"),
+        "expected interval validation message, got: {stderr}"
+    );
+}

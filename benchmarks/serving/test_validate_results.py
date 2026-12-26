@@ -590,6 +590,45 @@ class ResultSemanticsTests(unittest.TestCase):
                                      ("throughput_req_s", ("throughput", "successful_requests_per_second"))):
                     self.assertEqual(f"{plots.aggregate(summaries, *path):.3f}", row[column])
 
+    def test_kv_utilization_series_is_recomputed_and_portable(self):
+        path, records, summary, metadata = self.add_run()
+        series_file = path / "per_request.kv_series.jsonl"
+        series_file.write_text(
+            '{"t_ms": 0.0, "value": 0.1}\n'
+            '{"t_ms": 500.0, "value": 0.9}\n'
+            '{"t_ms": 1000.0, "value": 0.5}\n',
+            encoding="utf-8",
+        )
+        summary["kv_utilization"] = {
+            "metric_name": "paged_engine_kv_utilization",
+            "sample_interval_ms": 500,
+            "samples": 3,
+            "failed_polls": 0,
+            "missing_metric_polls": 0,
+            "mean": 0.5,
+            "max": 0.9,
+            "p95": 0.9,
+            "series_path": "per_request.kv_series.jsonl",
+        }
+        self.save_run(path, records, summary, metadata)
+        report, _, _ = validator.audit_package(self.root)
+        self.assertEqual(report["status"], "passed", report["errors"])
+
+        # 篡改 mean 必须被重算门禁抓出
+        summary["kv_utilization"]["mean"] = 0.8
+        self.save_run(path, records, summary, metadata)
+        report, _, _ = validator.audit_package(self.root)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("value_mismatch", [i["code"] for i in report["errors"]])
+
+        # 泄露绝对路径必须被拒绝
+        summary["kv_utilization"]["mean"] = 0.5
+        summary["kv_utilization"]["series_path"] = str(series_file)
+        self.save_run(path, records, summary, metadata)
+        report, _, _ = validator.audit_package(self.root)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("invalid_series_path", [i["code"] for i in report["errors"]])
+
 
 if __name__ == "__main__":
     unittest.main()

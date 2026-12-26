@@ -137,6 +137,41 @@ def check_metric(summary, key, values, location):
         same(field(metric, label, location), percentile(values, percent), f"{location}.{key}.{label}")
 
 
+def validate_kv_utilization(run, summary, location):
+    if "kv_utilization" not in summary or summary["kv_utilization"] is None:
+        return
+    kv = mapping(summary["kv_utilization"], f"{location}.kv_utilization")
+    text(field(kv, "metric_name", location), f"{location}.kv_utilization.metric_name")
+    integer(field(kv, "sample_interval_ms", location),
+            f"{location}.kv_utilization.sample_interval_ms", 1)
+    integer(field(kv, "failed_polls", location), f"{location}.kv_utilization.failed_polls")
+    integer(field(kv, "missing_metric_polls", location),
+            f"{location}.kv_utilization.missing_metric_polls")
+    series_rel = text(field(kv, "series_path", location), f"{location}.kv_utilization.series_path")
+    series_rel_path = Path(series_rel)
+    require(not series_rel_path.is_absolute() and series_rel_path.name == series_rel
+            and series_rel not in (".", ".."),
+            "invalid_series_path", f"{location}.kv_utilization.series_path",
+            "series_path 必须是同目录相对文件名，不得含目录或绝对路径")
+    series_file = run / series_rel_path
+    require(series_file.is_file(), "missing_file", series_file, "缺少声明的 KV 利用率原始序列文件")
+    values = []
+    for index, line in enumerate(read_text(series_file).splitlines(), 1):
+        if not line.strip():
+            continue
+        sample = decode_json(line, f"{series_file}:{index}")
+        number(field(sample, "t_ms", f"{series_file}:{index}"), f"{series_file}:{index}.t_ms")
+        values.append(float(number(field(sample, "value", f"{series_file}:{index}"),
+                                   f"{series_file}:{index}.value")))
+    same(field(kv, "samples", location), len(values), f"{location}.kv_utilization.samples")
+    same(field(kv, "mean", location),
+         sum(values) / len(values) if values else None, f"{location}.kv_utilization.mean")
+    same(field(kv, "max", location),
+         max(values) if values else None, f"{location}.kv_utilization.max")
+    same(field(kv, "p95", location),
+         percentile(values, 95), f"{location}.kv_utilization.p95")
+
+
 def validate_records(path, config, wall_secs, warnings):
     records = [decode_json(line, f"{path}:{index}")
                for index, line in enumerate(read_text(path).splitlines(), 1) if line.strip()]
@@ -320,6 +355,7 @@ def validate_run(run, root_metadata, formal, warnings):
     same(field(throughput, "output_tokens_per_second", loc),
          token_total / wall if successful and len(known) == len(successful) else None,
          f"{loc}.throughput.output_tokens_per_second")
+    validate_kv_utilization(run, summary, loc)
     tag = match["tag"] if config["mode"] == "closed" else f"rate{float(config['rate'])!r}"
     group = (match["engine"], match["mode"], tag, match["ds"])
     signature = {f"config.{key}": config[key] for key in CONFIG_FIELDS}
