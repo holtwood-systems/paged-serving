@@ -115,7 +115,7 @@
 - [ ] 7B 单流 TPOT 异常定位（per-step kernel 计时 / FFI step 探针），再决定是否重采矩阵
 - [ ] `/readyz` 在权重后台加载期间即返回 200 的预热期竞态（7B 包记录：加载完成才
       ready 或预热期 503）
-- [ ] 补齐 KV 利用率采样、取消/HOL/fairness 场景，原始请求与负结果一并归档
+- [ ] 取消/HOL/fairness 场景矩阵，原始请求与负结果一并归档（KV 利用率采样器已落地：loadgen `--kv-metric-name` 测量窗口采样 + 原始时序入档，见 2026-12-26 笔记；真实矩阵重采仍待 GPU）
 - [ ] 把本仓库的调度练习转化为对 vLLM / SGLang 的理解与 PR
 - [ ] 从调度器/内存管理相关的 good-first-issue 入手
 
