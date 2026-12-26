@@ -4,7 +4,7 @@
 //!
 //! # 并发模型
 //!
-//! [`InferenceEngine`] 由唯一的后台任务（"引擎循环"）独占持有，HTTP handler
+//! [`crate::InferenceEngine`] 由唯一的后台任务（"引擎循环"）独占持有，HTTP handler
 //! 不持锁、也不在 async 运行时上执行同步推理：
 //!
 //! - handler 通过 mpsc 通道提交请求，并等待该请求的专属事件流；

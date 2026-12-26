@@ -101,22 +101,129 @@ fn tokens_before_char(
     tokens.len()
 }
 
-/// 每请求的 stop 扫描状态。
+/// 单请求输出流状态：统一增量解码与 stop 序列检测（单一 IncrementalDecoder）。
 ///
-/// 每步都 `try_decode` 整个输出前缀会让整段生成为 O(T²)；这里用增量
-/// 解码器只处理新 token，并把 stop 搜索限制在「上次已扫描文本的回退窗口」
-/// 内（窗口长度 = 最长 stop 序列 - 1），总工作量为 O(T)。
-struct StopScanState {
-    /// 与输出流相同的增量解码器；拼接结果等于最终一次 decode。
+/// - 无 stop 序列时零滞留，逐 token 直接透传解码片段；
+/// - 配置了 stop 序列时，维持 `max_stop_len - 1` 字节的尾部滞留窗口（对齐 UTF-8 字符边界），
+///   避免跨 token stop 前缀提前泄漏到流式 SSE；命中 stop 时只冲刷截断前的安全前缀，
+///   正常结束时由 `finish()` 冲刷 decoder 与滞留缓冲。
+struct OutputStreamState {
     decoder: Box<dyn IncrementalDecoder>,
-    /// 已增量解码出的输出文本。
-    text: String,
-    /// 已喂给 decoder 的 token 数。
-    seen: usize,
-    /// `text` 中已搜索过的字节数。
-    scanned: usize,
-    /// 最长 stop 序列的字节长度（跨扫描边界命中的回退窗口）。
+    stops: Vec<String>,
     max_stop_len: usize,
+    /// 仅在 `max_stop_len > 0` 时累积已解码文本，避免无 stop 请求额外拷贝。
+    text: String,
+    emitted: usize,
+    scanned: usize,
+}
+
+enum StreamPush {
+    /// 正常推进，携带本步可安全推送给客户端的文本（可能为空）。
+    Emit(Option<String>),
+    /// 命中 stop 序列，返回 stop 起点在 `text` 中的字节偏移。
+    StopAt(usize),
+}
+
+impl OutputStreamState {
+    fn new(decoder: Box<dyn IncrementalDecoder>, raw_stops: &[String]) -> Self {
+        let stops: Vec<String> = raw_stops
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let max_stop_len = stops.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            decoder,
+            stops,
+            max_stop_len,
+            text: String::new(),
+            emitted: 0,
+            scanned: 0,
+        }
+    }
+
+    fn has_stops(&self) -> bool {
+        self.max_stop_len > 0
+    }
+
+    /// 搜索新增文本中最早出现的 stop 起点（全局字节偏移），回退窗口 `max_stop_len - 1`。
+    fn scan_stop(&mut self) -> Option<usize> {
+        let mut from = self
+            .scanned
+            .saturating_sub(self.max_stop_len.saturating_sub(1));
+        from = from.min(self.text.len());
+        while from > 0 && !self.text.is_char_boundary(from) {
+            from -= 1;
+        }
+        if let Some(offset) = find_stop_sequence(&self.text[from..], &self.stops) {
+            Some(from + offset)
+        } else {
+            self.scanned = self.text.len();
+            None
+        }
+    }
+
+    fn push(&mut self, token: TokenId) -> Result<StreamPush, String> {
+        let piece = self.decoder.push(token)?;
+        if !self.has_stops() {
+            return Ok(StreamPush::Emit(piece.filter(|s| !s.is_empty())));
+        }
+        if let Some(p) = piece {
+            self.text.push_str(&p);
+        }
+        if let Some(start) = self.scan_stop() {
+            return Ok(StreamPush::StopAt(start));
+        }
+        let holdback = self.max_stop_len.saturating_sub(1);
+        let mut safe_end = self.text.len().saturating_sub(holdback);
+        while safe_end > self.emitted && !self.text.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        if safe_end > self.emitted {
+            let chunk = self.text[self.emitted..safe_end].to_string();
+            self.emitted = safe_end;
+            Ok(StreamPush::Emit(Some(chunk)))
+        } else {
+            Ok(StreamPush::Emit(None))
+        }
+    }
+
+    /// 命中 stop 并确定保留字节前缀上限 `kept_len` 后，冲刷尚未发出的安全前缀。
+    fn take_prefix_up_to(&mut self, kept_len: usize) -> Option<String> {
+        let mut end = kept_len.min(self.text.len());
+        while end > self.emitted && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end > self.emitted {
+            let chunk = self.text[self.emitted..end].to_string();
+            self.emitted = end;
+            Some(chunk)
+        } else {
+            None
+        }
+    }
+
+    /// 正常终态收尾：冲刷 decoder 内部残余及滞留缓冲。
+    /// 若滞留末尾冲刷后触发了 stop，返回 `StopAt(start)` 由调用方截断。
+    fn finish(&mut self) -> Result<StreamPush, String> {
+        let tail = self.decoder.finish()?;
+        if !self.has_stops() {
+            return Ok(StreamPush::Emit(tail.filter(|s| !s.is_empty())));
+        }
+        if let Some(t) = tail {
+            self.text.push_str(&t);
+        }
+        if let Some(start) = self.scan_stop() {
+            return Ok(StreamPush::StopAt(start));
+        }
+        if self.emitted < self.text.len() {
+            let chunk = self.text[self.emitted..].to_string();
+            self.emitted = self.text.len();
+            Ok(StreamPush::Emit(Some(chunk)))
+        } else {
+            Ok(StreamPush::Emit(None))
+        }
+    }
 }
 
 /// 推理引擎
@@ -144,11 +251,8 @@ pub struct InferenceEngine {
     tokenizer: Box<dyn TokenizerTrait>,
     scheduler: Scheduler,
     execution_pipeline: BatchExecutionPipeline,
-    /// 每请求增量解码器：生命周期与请求一致（完成/取消/失败时销毁），
-    /// 保证流式片段拼接 == 最终一次性 decode 文本。
-    decoders: HashMap<RequestId, Box<dyn IncrementalDecoder>>,
-    /// 每请求 stop 扫描状态：只解码新 token，避免每步全量 decode 的 O(T²)。
-    stop_scans: HashMap<RequestId, StopScanState>,
+    /// 每请求输出流状态（单一增量解码器 + stop 尾部滞留检测），生命周期与请求一致。
+    output_streams: HashMap<RequestId, OutputStreamState>,
     eos_token_id: u32,
     total_requests: u64,
     completed_requests_count: u64,
@@ -196,8 +300,7 @@ impl InferenceEngine {
             tokenizer,
             scheduler,
             execution_pipeline,
-            decoders: HashMap::new(),
-            stop_scans: HashMap::new(),
+            output_streams: HashMap::new(),
             eos_token_id,
             total_requests: 0,
             completed_requests_count: 0,
@@ -235,8 +338,7 @@ impl InferenceEngine {
             tokenizer,
             scheduler,
             execution_pipeline,
-            decoders: HashMap::new(),
-            stop_scans: HashMap::new(),
+            output_streams: HashMap::new(),
             eos_token_id,
             total_requests: 0,
             completed_requests_count: 0,
@@ -335,6 +437,7 @@ impl InferenceEngine {
 
         // 创建请求（使用实例级 ID）
         let request_id = self.next_request_id;
+        let output_stream = OutputStreamState::new(self.tokenizer.create_decoder(), &params.stop);
         let request = Request::new(request_id, input_tokens, params);
 
         // 添加到调度器；成功后才推进 request_id，避免 add_request 失败
@@ -342,8 +445,7 @@ impl InferenceEngine {
         self.scheduler.add_request(request)?;
         self.next_request_id += 1;
         self.total_requests += 1;
-        self.decoders
-            .insert(request_id, self.tokenizer.create_decoder());
+        self.output_streams.insert(request_id, output_stream);
 
         Ok((request_id, prompt_tokens))
     }
@@ -430,15 +532,10 @@ impl InferenceEngine {
             }
         }
 
-        // PSERV-105：stop 序列生成端检测（在 decoder push 之前，
-        // 命中后触发 token 不会作为片段推送给客户端）。
-        self.apply_stop_sequences(&generated);
-
-        // 用每请求增量解码器把新 token 解码为文本片段。
-        // 解码失败时让请求诚实失败（tokenizer 错误），而不是静默丢失文本。
+        // 单一每请求输出流：同一次增量解码同时完成 stop 检测（含尾部滞留防泄漏）与流式切片产出。
         let mut chunks: Vec<StepChunk> = Vec::new();
         for (request_id, token) in generated {
-            let Some(decoder) = self.decoders.get_mut(&request_id) else {
+            let Some(stream) = self.output_streams.get_mut(&request_id) else {
                 continue;
             };
             // 该 token 的 logprob（update_sequences 已把 logprobs 累积到请求）
@@ -447,14 +544,35 @@ impl InferenceEngine {
                 .get_request_by_id(request_id)
                 .filter(|r| r.params.logprobs.is_some())
                 .and_then(|r| r.logprobs.last().cloned());
-            match decoder.push(token) {
-                Ok(Some(text)) if !text.is_empty() => {
-                    chunks.push((request_id, text, token_logprobs))
+            match stream.push(token) {
+                Ok(StreamPush::Emit(Some(text))) if !text.is_empty() => {
+                    chunks.push((request_id, text, token_logprobs));
                 }
-                Ok(_) => {}
+                Ok(StreamPush::Emit(_)) => {}
+                Ok(StreamPush::StopAt(start)) => {
+                    let stop_trunc = self.scheduler.get_request_by_id(request_id).map(|req| {
+                        let keep = tokens_before_char(&req.output_tokens, &*self.tokenizer, start);
+                        let kept_len = self
+                            .tokenizer
+                            .try_decode(&req.output_tokens[..keep])
+                            .map(|t| t.len())
+                            .unwrap_or(start)
+                            .min(start);
+                        (keep, kept_len)
+                    });
+                    if let Some((keep, kept_len)) = stop_trunc {
+                        if let Some(prefix) = stream.take_prefix_up_to(kept_len) {
+                            chunks.push((request_id, prefix, None));
+                        }
+                        if self.scheduler.complete_by_stop_sequence(request_id, keep) {
+                            self.output_streams.remove(&request_id);
+                        }
+                    }
+                }
                 Err(msg) => {
                     self.scheduler
                         .fail_by_request_id(request_id, &format!("tokenizer decode failed: {msg}"));
+                    self.output_streams.remove(&request_id);
                 }
             }
         }
@@ -465,92 +583,10 @@ impl InferenceEngine {
         Ok(StepEvents { completed, chunks })
     }
 
-    /// PSERV-105：对本次生成过 token 且配置了 stop 序列的请求做生成端检测。
+    /// 排出所有到达终态的请求；同时销毁其输出流状态。
     ///
-    /// 一旦输出文本命中任一 stop 序列：把输出 token 截断到序列之前、
-    /// 标记请求完成（`finish_reason="stop"`），并销毁其增量解码器——
-    /// 已推送的片段无法撤回，避免 `finish()` 把未截断的文本回放给客户端。
-    fn apply_stop_sequences(&mut self, generated: &[(RequestId, TokenId)]) {
-        let mut to_stop: Vec<(RequestId, usize)> = Vec::new();
-        for &(request_id, _) in generated {
-            let Some(req) = self.scheduler.get_request_by_id(request_id) else {
-                self.stop_scans.remove(&request_id);
-                continue;
-            };
-            if req.params.stop.is_empty() {
-                continue;
-            }
-
-            if !self.stop_scans.contains_key(&request_id) {
-                let max_stop_len = req.params.stop.iter().map(|s| s.len()).max().unwrap_or(0);
-                self.stop_scans.insert(
-                    request_id,
-                    StopScanState {
-                        decoder: self.tokenizer.create_decoder(),
-                        text: String::new(),
-                        seen: 0,
-                        scanned: 0,
-                        max_stop_len,
-                    },
-                );
-            }
-            let state = self
-                .stop_scans
-                .get_mut(&request_id)
-                .expect("stop scan state inserted above");
-
-            // 只解码本步新增的 token。首次出现时可能已有多个 token。
-            let mut decode_failed = false;
-            while state.seen < req.output_tokens.len() {
-                let token = req.output_tokens[state.seen];
-                match state.decoder.push(token) {
-                    Ok(Some(piece)) => state.text.push_str(&piece),
-                    Ok(None) => {}
-                    Err(_) => {
-                        decode_failed = true;
-                        break;
-                    }
-                }
-                state.seen += 1;
-            }
-            if decode_failed {
-                // 与旧行为一致：tokenizer 失败时本步跳过 stop 检测；
-                // 丢弃半成品，下一步从头重建（请求通常也会因解码失败而终止）。
-                self.stop_scans.remove(&request_id);
-                continue;
-            }
-
-            // 只扫描新文本：回退最长 stop 长度 - 1 字节，覆盖跨边界命中。
-            let mut from = state
-                .scanned
-                .saturating_sub(state.max_stop_len.saturating_sub(1));
-            from = from.min(state.text.len());
-            while from > 0 && !state.text.is_char_boundary(from) {
-                from -= 1;
-            }
-            if let Some(offset) = find_stop_sequence(&state.text[from..], &req.params.stop) {
-                let start = from + offset;
-                // 命中时才做一次 O(T) 的 token 边界换算，正常路径不付这个成本。
-                let keep = tokens_before_char(&req.output_tokens, &*self.tokenizer, start);
-                to_stop.push((request_id, keep));
-            } else {
-                state.scanned = state.text.len();
-            }
-        }
-        for (request_id, keep) in to_stop {
-            // 只有真正找到并截断了请求才销毁解码器；否则保持现有生命周期，
-            // 由 collect_completed_requests 统一回收。
-            if self.scheduler.complete_by_stop_sequence(request_id, keep) {
-                self.decoders.remove(&request_id);
-            }
-            self.stop_scans.remove(&request_id);
-        }
-    }
-
-    /// 排出所有到达终态的请求；同时销毁其增量解码器。
-    ///
-    /// 对成功完成的请求调用 `finish()` 冲刷末尾文本，作为本步附加片段返回
-    /// （保证在 Done 事件之前送达）；失败/取消的请求直接丢弃解码器状态。
+    /// 对成功完成的请求调用 `finish()` 冲刷 decoder 与 stop 滞留缓冲，作为本步附加片段返回
+    /// （保证在 Done 事件之前送达）；失败/取消的请求直接丢弃状态。
     /// 到达终态的序列会先通知后端释放物理 KV 资源（[`GPUExecutorTrait::sequences_finished`]）。
     pub(crate) fn collect_completed_requests(&mut self) -> (Vec<CompletedRequest>, Vec<StepChunk>) {
         let completed_requests = self.scheduler.take_completed_with_seq_ids();
@@ -569,9 +605,38 @@ impl InferenceEngine {
         let mut tail_chunks: Vec<StepChunk> = Vec::new();
         let results = completed_requests
             .into_iter()
-            .map(|(_, req)| {
-                let decoder = self.decoders.remove(&req.id);
-                self.stop_scans.remove(&req.id);
+            .map(|(_, mut req)| {
+                let mut stream = self.output_streams.remove(&req.id);
+                // 正常完成且未在步进中命中 stop 时，先冲刷 decoder/滞留缓冲；
+                // 若滞后解码器在 finish() 才吐出末尾 stop 序列，在此完成截断并标记 Stop。
+                let mut pending_tail: Option<String> = None;
+                if matches!(req.state, RequestState::Completed) && !req.stop_sequence_hit {
+                    if let Some(ref mut s) = stream {
+                        match s.finish() {
+                            Ok(StreamPush::Emit(tail)) => {
+                                pending_tail = tail.filter(|t| !t.is_empty());
+                            }
+                            Ok(StreamPush::StopAt(start)) => {
+                                let keep =
+                                    tokens_before_char(&req.output_tokens, &*self.tokenizer, start);
+                                req.output_tokens.truncate(keep);
+                                req.logprobs.truncate(keep);
+                                req.stop_sequence_hit = true;
+                                let kept_len = self
+                                    .tokenizer
+                                    .try_decode(&req.output_tokens)
+                                    .map(|t| t.len())
+                                    .unwrap_or(start)
+                                    .min(start);
+                                pending_tail = s.take_prefix_up_to(kept_len);
+                            }
+                            Err(msg) => {
+                                log::warn!("decoder finish failed for request {}: {msg}", req.id);
+                            }
+                        }
+                    }
+                }
+
                 let input_text = self.tokenizer.try_decode(&req.input_tokens).ok();
                 let decoded_output = self.tokenizer.try_decode(&req.output_tokens);
                 let tokenization_error = decoded_output.as_ref().err().cloned();
@@ -609,17 +674,9 @@ impl InferenceEngine {
                 };
 
                 if success {
-                    if let Some(mut decoder) = decoder {
-                        match decoder.finish() {
-                            Ok(Some(tail)) if !tail.is_empty() => {
-                                // finish() 冲刷的末尾文本不对应单个新 token，logprobs 置空
-                                tail_chunks.push((req.id, tail, None));
-                            }
-                            Ok(_) => {}
-                            Err(msg) => {
-                                log::warn!("decoder finish failed for request {}: {msg}", req.id);
-                            }
-                        }
+                    if let Some(tail) = pending_tail {
+                        // finish() 冲刷的末尾文本不对应单个新 token，logprobs 置空
+                        tail_chunks.push((req.id, tail, None));
                     }
                 }
 
@@ -741,10 +798,10 @@ impl InferenceEngine {
         self.scheduler.fail_by_request_id(request_id, reason)
     }
 
-    /// 当前存活的每请求增量解码器数量（测试用：验证状态随终态清理）。
+    /// 当前存活的每请求输出流数量（测试用：验证状态随终态清理）。
     #[cfg(test)]
     fn num_live_decoders(&self) -> usize {
-        self.decoders.len()
+        self.output_streams.len()
     }
 
     /// 检查是否有待处理的工作
@@ -833,1313 +890,5 @@ impl InferenceEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{TokenizerConfig, TokenizerKind};
-    use crate::error::EngineError;
-    use crate::gpu_executor::ExecutorCapabilities;
-    use crate::test_utils::{
-        create_test_config, test_params, write_test_tokenizer_json, AlwaysFailExecutor,
-        ConstantTokenExecutor, SequenceExecutor,
-    };
-    use crate::tokenizer::SimpleTokenizer;
-    use crate::types::{ExecutionBatch, ExecutionOutput, SeqId};
-    use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    /// 记录 `sequences_finished` 收到的 seq id；可配置 execute 失败与否。
-    struct RecordingExecutor {
-        fail: bool,
-        finished: Arc<Mutex<Vec<SeqId>>>,
-    }
-
-    impl RecordingExecutor {
-        fn new(fail: bool) -> (Self, Arc<Mutex<Vec<SeqId>>>) {
-            let finished = Arc::new(Mutex::new(Vec::new()));
-            (
-                Self {
-                    fail,
-                    finished: finished.clone(),
-                },
-                finished,
-            )
-        }
-    }
-
-    impl GPUExecutorTrait for RecordingExecutor {
-        fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
-            if self.fail {
-                return Err(EngineError::KernelLaunchFailed(
-                    "recorded executor failure".to_string(),
-                ));
-            }
-            Ok(ExecutionOutput {
-                next_tokens: vec![123; batch.seq_ids.len()],
-                seq_ids: batch.seq_ids.clone(),
-                logprobs: Vec::new(),
-            })
-        }
-
-        fn sequences_finished(&mut self, seq_ids: &[SeqId]) {
-            self.finished.lock().unwrap().extend_from_slice(seq_ids);
-        }
-    }
-
-    struct TimeoutThenSuccessExecutor {
-        attempts: u32,
-    }
-
-    impl GPUExecutorTrait for TimeoutThenSuccessExecutor {
-        fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
-            if self.attempts == 0 {
-                self.attempts += 1;
-                Err(EngineError::GpuTimeout)
-            } else {
-                Ok(ExecutionOutput {
-                    next_tokens: vec![123; batch.seq_ids.len()],
-                    seq_ids: batch.seq_ids.clone(),
-                    logprobs: Vec::new(),
-                })
-            }
-        }
-
-        fn capabilities(&self) -> ExecutorCapabilities {
-            // 确定性测试后端：超时后重放安全，允许重试。
-            ExecutorCapabilities {
-                sampling: false,
-                retry_safe: true,
-                ..ExecutorCapabilities::GREEDY_ONLY
-            }
-        }
-    }
-
-    struct AlwaysTimeoutExecutor;
-
-    impl GPUExecutorTrait for AlwaysTimeoutExecutor {
-        fn execute(&mut self, _batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
-            Err(EngineError::GpuTimeout)
-        }
-
-        fn capabilities(&self) -> ExecutorCapabilities {
-            // 保持 retry_safe=true，以便保留"重试耗尽后失败"的既有测试。
-            ExecutorCapabilities {
-                sampling: false,
-                retry_safe: true,
-                ..ExecutorCapabilities::GREEDY_ONLY
-            }
-        }
-    }
-
-    /// 逐序列失败后端：模拟 ABI v3 seq_status——输出中故意漏掉一个 seq_id，
-    /// 引擎必须把"调度集合 − 输出集合"判为逐序列失败而非株连整批。
-    struct PartialFailExecutor {
-        /// 要从输出中剔除的 seq_id（模拟后端标记该序列失败）。
-        drop_seq: SeqId,
-    }
-
-    impl GPUExecutorTrait for PartialFailExecutor {
-        fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
-            let keep: Vec<usize> = (0..batch.seq_ids.len())
-                .filter(|&i| batch.seq_ids[i] != self.drop_seq)
-                .collect();
-            Ok(ExecutionOutput {
-                next_tokens: keep.iter().map(|_| 123u32).collect(),
-                seq_ids: keep.iter().map(|&i| batch.seq_ids[i]).collect(),
-                logprobs: Vec::new(),
-            })
-        }
-    }
-
-    /// 非幂等超时后端：即使有重试预算也绝不重放同一 batch。
-    struct NonRetrySafeTimeoutExecutor {
-        attempts: Arc<Mutex<u32>>,
-    }
-
-    impl NonRetrySafeTimeoutExecutor {
-        fn new() -> (Self, Arc<Mutex<u32>>) {
-            let attempts = Arc::new(Mutex::new(0));
-            (
-                Self {
-                    attempts: attempts.clone(),
-                },
-                attempts,
-            )
-        }
-    }
-
-    impl GPUExecutorTrait for NonRetrySafeTimeoutExecutor {
-        fn execute(&mut self, _batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
-            *self.attempts.lock().unwrap() += 1;
-            Err(EngineError::GpuTimeout)
-        }
-
-        fn capabilities(&self) -> ExecutorCapabilities {
-            ExecutorCapabilities {
-                sampling: false,
-                retry_safe: false,
-                ..ExecutorCapabilities::GREEDY_ONLY
-            }
-        }
-    }
-
-    #[test]
-    fn test_engine_creation() {
-        let config = create_test_config();
-        let engine = InferenceEngine::new(config);
-
-        assert!(engine.is_ok());
-    }
-
-    #[test]
-    fn test_engine_creation_fails_when_huggingface_tokenizer_file_is_missing() {
-        let config = EngineConfig {
-            tokenizer: TokenizerConfig {
-                kind: TokenizerKind::HuggingFace,
-                path: Some("/tmp/does-not-exist-tokenizer.json".into()),
-            },
-            ..create_test_config()
-        };
-
-        let engine = InferenceEngine::new(config);
-        assert!(matches!(engine, Err(EngineError::Tokenization(_))));
-    }
-
-    #[test]
-    fn test_submit_request_uses_configured_huggingface_tokenizer() {
-        let path = write_test_tokenizer_json();
-        let config = EngineConfig {
-            max_model_len: 6,
-            tokenizer: TokenizerConfig {
-                kind: TokenizerKind::HuggingFace,
-                path: Some(path.clone()),
-            },
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let result = engine.submit_request(
-            "hello world",
-            GenerationParams {
-                max_tokens: 1,
-                ..GenerationParams::default()
-            },
-        );
-
-        assert!(
-            result.is_ok(),
-            "configured HuggingFace tokenizer should be used"
-        );
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_cancel_request_stops_generation_and_surfaces_typed_cancellation() {
-        let mut engine = InferenceEngine::new(create_test_config()).unwrap();
-        let (request_id, _) = engine
-            .submit_request(
-                "Hello world",
-                GenerationParams {
-                    max_tokens: 50,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-
-        // 推进一步让请求进入 decode
-        engine.step().unwrap();
-        assert!(engine.has_pending_work());
-
-        assert!(engine.cancel_request(request_id));
-
-        // 即使没有其他工作，run 也必须排出取消产生的失败终态
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert!(completed[0]
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("cancelled"));
-        assert!(!engine.has_pending_work());
-
-        assert!(!engine.cancel_request(999));
-    }
-
-    #[test]
-    fn test_submit_request() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 10,
-            ..GenerationParams::default()
-        };
-
-        let result = engine.submit_request("Hello", params);
-        assert!(result.is_ok());
-        assert!(engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_submit_request_rejects_non_greedy_params_on_greedy_only_backend() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        // temperature != 0.0：CPU 参考后端没有实现采样，必须诚实失败
-        let sampled = GenerationParams {
-            max_tokens: 10,
-            temperature: 1.0,
-            top_p: 1.0,
-            stop: Vec::new(),
-            logprobs: None,
-            priority: 0,
-        };
-        let result = engine.submit_request("Hello", sampled);
-        assert!(
-            matches!(result, Err(EngineError::UnsupportedGenerationMode(_))),
-            "non-zero temperature must be rejected, got {result:?}"
-        );
-
-        // top_p != 1.0：同样拒绝（即使 temperature == 0.0）
-        let top_p = GenerationParams {
-            max_tokens: 10,
-            temperature: 0.0,
-            top_p: 0.9,
-            stop: Vec::new(),
-            logprobs: None,
-            priority: 0,
-        };
-        let result = engine.submit_request("Hello", top_p);
-        assert!(
-            matches!(result, Err(EngineError::UnsupportedGenerationMode(_))),
-            "top_p != 1.0 must be rejected, got {result:?}"
-        );
-
-        // greedy 组合仍然接受
-        let greedy = GenerationParams {
-            max_tokens: 10,
-            temperature: 0.0,
-            top_p: 1.0,
-            stop: Vec::new(),
-            logprobs: None,
-            priority: 0,
-        };
-        assert!(engine.submit_request("Hello", greedy).is_ok());
-    }
-
-    #[test]
-    fn test_submit_empty_request() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams::default();
-        let result = engine.submit_request("", params);
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_submit_invalid_params() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 0,
-            ..GenerationParams::default()
-        };
-
-        let result = engine.submit_request("Hello", params);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_submit_request_rejects_total_length_over_limit() {
-        let config = EngineConfig {
-            max_model_len: 8,
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 4,
-            ..GenerationParams::default()
-        };
-
-        let result = engine.submit_request("Hello", params);
-        assert!(matches!(result, Err(EngineError::TotalLengthTooLong(_, 8))));
-    }
-
-    #[test]
-    fn test_submit_request_allows_total_length_at_limit() {
-        let config = EngineConfig {
-            max_model_len: 11,
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 4,
-            ..GenerationParams::default()
-        };
-
-        let result = engine.submit_request("Hello", params);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_submit_request_rejects_prompt_too_long_before_generation_check() {
-        let config = EngineConfig {
-            max_model_len: 3,
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let result = engine.submit_request("Hello", GenerationParams::default());
-        assert!(matches!(result, Err(EngineError::InputTooLong(_, 3))));
-    }
-
-    #[test]
-    fn test_step() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 5,
-            ..GenerationParams::default()
-        };
-
-        engine.submit_request("Hi", params).unwrap();
-
-        let mut completed = Vec::new();
-        for _ in 0..10 {
-            completed.extend(engine.step().unwrap());
-        }
-
-        assert_eq!(
-            completed.len(),
-            1,
-            "request should complete within 10 steps"
-        );
-        assert!(completed[0].success);
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_completed_request_preserves_input_text() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].input_text.as_deref(), Some("Hello"));
-    }
-
-    #[test]
-    fn test_run_to_completion() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 3,
-            ..GenerationParams::default()
-        };
-
-        engine.submit_request("Test", params).unwrap();
-
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1, "the submitted request must complete");
-        assert!(completed[0].success);
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_run_oversized_prompt_fails_not_stranded() {
-        // B12 回归：所需 KV 块数超过内存水位线的长 prompt 会被调度器
-        // 立即失败并排出——run() 必须返回该请求的失败终态，而不是遗留
-        // 在 pending（调用方拿不到结果）。
-        // 1000 字符 → 1002 tokens（BOS/EOS）→ ceil(1002/16)=63 块
-        // > floor(64*0.9)=57 水位线，永久不可调度。
-        let config = EngineConfig {
-            max_num_blocks: 64,
-            max_total_tokens: 1024,
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        engine
-            .submit_request(
-                &"a".repeat(1000),
-                GenerationParams {
-                    max_tokens: 4,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1, "请求不能被遗留，必须返回失败终态");
-        assert!(!completed[0].success, "超预算请求应失败");
-        let err = completed[0].error.as_ref().expect("失败请求应有错误信息");
-        assert!(
-            err.contains("watermark"),
-            "错误应说明水位线限制，实际: {err}"
-        );
-        assert!(!engine.has_pending_work(), "run() 后不应残留 pending");
-    }
-
-    #[test]
-    fn test_multiple_requests() {
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let params = GenerationParams {
-            max_tokens: 2,
-            ..GenerationParams::default()
-        };
-
-        for i in 0..3 {
-            engine
-                .submit_request(&format!("Request {}", i), params.clone())
-                .unwrap();
-        }
-
-        let completed = engine.run();
-        assert_eq!(completed.len(), 3, "all three requests must complete");
-        assert!(completed.iter().all(|c| c.success));
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_executor_failure_marks_request_failed_and_clears_pending_work() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(AlwaysFailExecutor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert!(completed[0].error.is_some());
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_partial_batch_failure_only_fails_dropped_sequence() {
-        // ABI v3：执行器只返回成功序列。seq 2（第二个请求）被模拟为后端
-        // 逐序列失败，seq 1 必须不受影响地正常完成。
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(PartialFailExecutor { drop_seq: 2 }),
-        )
-        .unwrap();
-
-        let (req_ok, _) = engine.submit_request("Hello", test_params(2)).unwrap();
-        let (req_bad, _) = engine.submit_request("World", test_params(2)).unwrap();
-
-        let completed = engine.run();
-
-        let ok = completed.iter().find(|r| r.request_id == req_ok).unwrap();
-        let bad = completed.iter().find(|r| r.request_id == req_bad).unwrap();
-        assert!(ok.success, "unaffected sequence must complete normally");
-        assert_eq!(ok.output_tokens.len(), 2);
-        assert!(!bad.success, "dropped sequence must be marked failed");
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_executor_failure_updates_failure_metrics() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(AlwaysFailExecutor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let _ = engine.run();
-
-        let metrics = engine.get_metrics();
-        assert_eq!(metrics.failed_requests, 1);
-        assert_eq!(metrics.completed_requests, 0);
-    }
-
-    #[test]
-    fn test_sequences_finished_called_on_normal_completion() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let (executor, finished) = RecordingExecutor::new(false);
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(executor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request(
-                "Hello",
-                GenerationParams {
-                    max_tokens: 1,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(completed[0].success);
-        assert_eq!(
-            *finished.lock().unwrap(),
-            vec![1],
-            "normal completion must notify backend of the finished sequence"
-        );
-    }
-
-    #[test]
-    fn test_sequences_finished_called_on_execution_failure() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let (executor, finished) = RecordingExecutor::new(true);
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(executor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert_eq!(
-            *finished.lock().unwrap(),
-            vec![1],
-            "execution failure must also notify backend to release KV"
-        );
-    }
-
-    #[test]
-    fn test_sequences_finished_called_on_cancel() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let (executor, finished) = RecordingExecutor::new(false);
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(executor),
-        )
-        .unwrap();
-
-        let (request_id, _) = engine
-            .submit_request(
-                "Hello",
-                GenerationParams {
-                    max_tokens: 50,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        engine.step().unwrap(); // 进入 decode
-        assert!(engine.cancel_request(request_id));
-
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert_eq!(
-            completed[0].cancellation,
-            Some(crate::CancellationReason::ClientDisconnected)
-        );
-        assert_eq!(engine.get_metrics().cancelled_requests, 1);
-        assert_eq!(engine.get_metrics().failed_requests, 0);
-        assert_eq!(
-            *finished.lock().unwrap(),
-            vec![1],
-            "cancel must also notify backend to release KV"
-        );
-    }
-
-    #[test]
-    fn test_terminal_metrics_use_state_not_error_text() {
-        use crate::CancellationReason;
-
-        let config = create_test_config();
-        let (executor, finished) = RecordingExecutor::new(false);
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            Scheduler::new(config),
-            Box::new(executor),
-        )
-        .unwrap();
-        let (success, _) = engine.submit_request("success", test_params(1)).unwrap();
-        let (client, _) = engine.submit_request("client", test_params(4)).unwrap();
-        let (shutdown, _) = engine.submit_request("shutdown", test_params(4)).unwrap();
-        let (failed, _) = engine.submit_request("failed", test_params(4)).unwrap();
-        assert!(engine.cancel_request(client));
-        assert!(engine.cancel_request_with_reason(shutdown, CancellationReason::ServerShutdown));
-        // 同样的文案仍是 Failed，不能被字符串前缀误判为取消。
-        assert!(engine.fail_request(failed, "request cancelled: backend failure"));
-        let completed = engine.run();
-        assert_eq!(completed.len(), 4);
-        assert!(
-            completed
-                .iter()
-                .find(|r| r.request_id == success)
-                .unwrap()
-                .success
-        );
-        assert_eq!(
-            completed
-                .iter()
-                .find(|r| r.request_id == shutdown)
-                .unwrap()
-                .cancellation,
-            Some(CancellationReason::ServerShutdown)
-        );
-        assert!(completed
-            .iter()
-            .find(|r| r.request_id == failed)
-            .unwrap()
-            .cancellation
-            .is_none());
-        let metrics = engine.get_metrics();
-        assert_eq!(metrics.total_requests, 4);
-        assert_eq!(metrics.completed_requests, 1);
-        assert_eq!(metrics.failed_requests, 1);
-        assert_eq!(metrics.cancelled_requests, 2);
-        assert_eq!(metrics.total_tokens_generated, 1);
-        assert_eq!(metrics.active_sequences, 0);
-        assert_eq!(metrics.memory_utilization, 0.0);
-        assert!(engine.run().is_empty());
-        assert!(!engine.cancel_request(client));
-        let mut ids = finished.lock().unwrap().clone();
-        ids.sort_unstable();
-        assert_eq!(
-            ids,
-            vec![1, 2, 3, 4],
-            "all terminal resources released exactly once"
-        );
-        assert_eq!(engine.get_metrics().cancelled_requests, 2);
-    }
-
-    #[test]
-    fn test_gpu_timeout_retries_once_then_succeeds() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(TimeoutThenSuccessExecutor { attempts: 0 }),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(completed[0].success);
-        assert!(completed[0].error.is_none());
-
-        let metrics = engine.get_metrics();
-        assert_eq!(metrics.failed_requests, 0);
-        assert_eq!(metrics.completed_requests, 1);
-    }
-
-    #[test]
-    fn test_streaming_chunks_concat_equals_final_output() {
-        // PSERV-102 核心性质：所有流式片段拼接 == 最终一次性 decode 文本
-        let config = create_test_config();
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let (request_id, _) = engine
-            .submit_request(
-                "Hello stream",
-                GenerationParams {
-                    max_tokens: 8,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-
-        let mut streamed = String::new();
-        let mut final_text = None;
-        while engine.has_pending_work() {
-            let events = engine.step_events().unwrap();
-            for (rid, chunk, _logprobs) in &events.chunks {
-                assert_eq!(*rid, request_id);
-                streamed.push_str(chunk);
-            }
-            for completed in events.completed {
-                assert_eq!(completed.request_id, request_id);
-                assert!(completed.success);
-                final_text = Some(completed.output_text);
-            }
-        }
-
-        assert_eq!(streamed, final_text.expect("request must complete"));
-        assert!(!streamed.is_empty());
-        assert_eq!(
-            engine.num_live_decoders(),
-            0,
-            "decoder state must be dropped on completion"
-        );
-    }
-
-    #[test]
-    fn test_decoder_state_cleaned_up_on_cancel_and_failure() {
-        // 取消路径：decoder 与 KV 资源一并清理
-        let mut engine = InferenceEngine::new(create_test_config()).unwrap();
-        let (request_id, _) = engine
-            .submit_request(
-                "cancel me",
-                GenerationParams {
-                    max_tokens: 50,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        engine.step().unwrap();
-        assert_eq!(engine.num_live_decoders(), 1);
-
-        assert!(engine.cancel_request(request_id));
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert_eq!(engine.num_live_decoders(), 0);
-
-        // 后端失败路径：decoder 同样被清理
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(AlwaysFailExecutor),
-        )
-        .unwrap();
-        engine
-            .submit_request("fail me", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert_eq!(engine.num_live_decoders(), 0);
-    }
-
-    /// push 阶段解码失败的 tokenizer：引擎必须让请求失败，而不是静默丢文本。
-    struct FailingDecodeTokenizer(SimpleTokenizer);
-
-    impl TokenizerTrait for FailingDecodeTokenizer {
-        fn try_encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
-            self.0.try_encode(text)
-        }
-        fn try_decode(&self, tokens: &[TokenId]) -> Result<String, String> {
-            self.0.try_decode(tokens)
-        }
-        fn vocab_size(&self) -> u32 {
-            self.0.vocab_size()
-        }
-        fn bos_token_id(&self) -> TokenId {
-            self.0.bos_token_id()
-        }
-        fn eos_token_id(&self) -> TokenId {
-            self.0.eos_token_id()
-        }
-        fn pad_token_id(&self) -> TokenId {
-            self.0.pad_token_id()
-        }
-        fn create_decoder(&self) -> Box<dyn crate::tokenizer::IncrementalDecoder> {
-            struct AlwaysFailDecoder;
-            impl crate::tokenizer::IncrementalDecoder for AlwaysFailDecoder {
-                fn push(&mut self, _token: TokenId) -> Result<Option<String>, String> {
-                    Err("simulated incremental decode failure".to_string())
-                }
-                fn finish(&mut self) -> Result<Option<String>, String> {
-                    Ok(None)
-                }
-            }
-            Box::new(AlwaysFailDecoder)
-        }
-    }
-
-    /// 单 token 解码返回固定字符串的测试 tokenizer：token 0 → "好"（3 字节）、
-    /// 1 → "A"、2 → "B"。用于验证 stop 序列的**字节偏移**处理。
-    struct FixedSegmentTokenizer;
-
-    impl TokenizerTrait for FixedSegmentTokenizer {
-        fn try_encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
-            // 非空文本编码为单个 token（让请求有合法输入）。
-            if text.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![0])
-            }
-        }
-        fn try_decode(&self, tokens: &[TokenId]) -> Result<String, String> {
-            let mut s = String::new();
-            for &t in tokens {
-                match t {
-                    0 => s.push('好'),
-                    1 => s.push('A'),
-                    2 => s.push('B'),
-                    _ => s.push('?'),
-                }
-            }
-            Ok(s)
-        }
-        fn vocab_size(&self) -> u32 {
-            3
-        }
-        fn bos_token_id(&self) -> TokenId {
-            0
-        }
-        fn eos_token_id(&self) -> TokenId {
-            0
-        }
-        fn pad_token_id(&self) -> TokenId {
-            0
-        }
-        fn create_decoder(&self) -> Box<dyn crate::tokenizer::IncrementalDecoder> {
-            struct NoopDecoder;
-            impl crate::tokenizer::IncrementalDecoder for NoopDecoder {
-                fn push(&mut self, _token: TokenId) -> Result<Option<String>, String> {
-                    Ok(None)
-                }
-                fn finish(&mut self) -> Result<Option<String>, String> {
-                    Ok(None)
-                }
-            }
-            Box::new(NoopDecoder)
-        }
-    }
-
-    #[test]
-    fn test_decoder_push_failure_fails_request_honestly() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(FailingDecodeTokenizer(SimpleTokenizer::new())),
-            scheduler,
-            Box::new(crate::test_utils::ConstantTokenExecutor { token: 65 }),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("decode failure", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert!(
-            completed[0]
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("tokenizer decode failed"),
-            "push failure must surface as tokenizer error, got {:?}",
-            completed[0].error
-        );
-        assert_eq!(engine.num_live_decoders(), 0);
-    }
-
-    /// HuggingFace 流式解码产生的中间片段与请求完成时的最终文本必须严格等价。
-    #[test]
-    fn test_streaming_equivalence_with_huggingface_decoder() {
-        let path = write_test_tokenizer_json();
-        let config = EngineConfig {
-            max_model_len: 64,
-            tokenizer: TokenizerConfig {
-                kind: TokenizerKind::HuggingFace,
-                path: Some(path.clone()),
-            },
-            ..create_test_config()
-        };
-        let mut engine = InferenceEngine::new(config).unwrap();
-
-        let (request_id, _) = engine
-            .submit_request(
-                "hello world",
-                GenerationParams {
-                    max_tokens: 4,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-
-        let mut streamed = String::new();
-        let mut final_text = None;
-        while engine.has_pending_work() {
-            let events = engine.step_events().unwrap();
-            for (rid, chunk, _logprobs) in &events.chunks {
-                assert_eq!(*rid, request_id);
-                streamed.push_str(chunk);
-            }
-            for completed in events.completed {
-                final_text = Some(completed.output_text);
-            }
-        }
-
-        assert_eq!(streamed, final_text.expect("request must complete"));
-        assert_eq!(engine.num_live_decoders(), 0);
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_gpu_timeout_exhausts_retries_then_fails_request() {
-        // 执行器持续超时：重试 max_retry_attempts 次后必须放弃，
-        // 将请求标记为失败并释放资源，而不是无限重试或静默挂起。
-        let config = create_test_config(); // max_retry_attempts: 2
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(AlwaysTimeoutExecutor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert!(
-            completed[0].error.as_deref().unwrap_or("").contains("GPU"),
-            "error should surface the GPU timeout, got {:?}",
-            completed[0].error
-        );
-        assert!(!engine.has_pending_work());
-
-        let metrics = engine.get_metrics();
-        assert_eq!(metrics.failed_requests, 1);
-        assert_eq!(metrics.completed_requests, 0);
-    }
-
-    #[test]
-    fn test_non_retry_safe_timeout_fails_without_replay() {
-        // 非幂等后端（retry_safe=false）：GpuTimeout 后不得重放同一 batch，
-        // execute 必须只被调用 1 次，请求直接失败。
-        let config = create_test_config(); // max_retry_attempts: 2
-        let scheduler = Scheduler::new(config.clone());
-        let (executor, attempts) = NonRetrySafeTimeoutExecutor::new();
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(executor),
-        )
-        .unwrap();
-
-        engine
-            .submit_request("Hello", GenerationParams::default())
-            .unwrap();
-        let completed = engine.run();
-
-        assert_eq!(completed.len(), 1);
-        assert!(!completed[0].success);
-        assert!(
-            completed[0].error.as_deref().unwrap_or("").contains("GPU"),
-            "error should surface the GPU timeout, got {:?}",
-            completed[0].error
-        );
-        assert!(!engine.has_pending_work());
-        assert_eq!(
-            *attempts.lock().unwrap(),
-            1,
-            "non-retry-safe backend must not replay the batch on timeout"
-        );
-    }
-
-    #[test]
-    fn test_completed_request_reports_finish_reason() {
-        // PSERV-103：成功完成的请求必须区分停止原因——
-        // 达到 max_tokens 截断 → Length，末 token 为 EOS → Stop。
-        let config = create_test_config();
-        // EOS 动态取自 tokenizer 而非硬编码，避免依赖默认 special token 配置。
-        let eos = SimpleTokenizer::new().eos_token_id();
-        // 恒生成一个确定 != EOS 的合法字符 id（65 是 'A'；若冲突则换 66）。
-        let non_eos = if eos == 65 { 66 } else { 65 };
-
-        // Length：执行器生成非 EOS token，请求被 max_tokens 截断。
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(ConstantTokenExecutor { token: non_eos }),
-        )
-        .unwrap();
-        engine.submit_request("hi", test_params(3)).unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].finish_reason, Some(FinishReason::Length));
-
-        // Stop：执行器每一步都生成 EOS，请求在首个 token 后自然停止。
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(ConstantTokenExecutor { token: eos }),
-        )
-        .unwrap();
-        engine.submit_request("hi", test_params(3)).unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].finish_reason, Some(FinishReason::Stop));
-    }
-
-    #[test]
-    fn test_stop_sequence_truncates_output_and_reports_stop() {
-        // PSERV-105：输出文本命中 stop 序列时请求立即停止；stop 序列本身
-        // 从输出中移除（保留此前缀），finish_reason 为 Stop。
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            // 逐 token 输出 A, A, B（SimpleTokenizer: 'A'=37, 'B'=38）：
-            // 第 3 步文本 "AAB" 命中 "AB"@1
-            Box::new(SequenceExecutor::new(vec![37, 37, 38])),
-        )
-        .unwrap();
-        engine
-            .submit_request(
-                "hi",
-                GenerationParams {
-                    max_tokens: 10,
-                    stop: vec!["AB".to_string()],
-                    logprobs: None,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        let result = &completed[0];
-        assert!(result.success);
-        // "AAB" 中 "AB" 起始于字符偏移 1 → 保留第 1 个 A，移除 AB
-        assert_eq!(result.output_tokens, vec![37]);
-        assert_eq!(result.output_text, "A");
-        assert_eq!(result.finish_reason, Some(FinishReason::Stop));
-        assert!(!engine.has_pending_work());
-    }
-
-    /// 统计 `try_decode` 调用次数的 tokenizer，用于验证 stop 扫描不再每步
-    /// 重新 decode 整个输出前缀。
-    struct CountingDecodeTokenizer {
-        inner: SimpleTokenizer,
-        decode_calls: Arc<AtomicUsize>,
-    }
-
-    impl TokenizerTrait for CountingDecodeTokenizer {
-        fn try_encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
-            self.inner.try_encode(text)
-        }
-        fn try_decode(&self, tokens: &[TokenId]) -> Result<String, String> {
-            self.decode_calls.fetch_add(1, Ordering::Relaxed);
-            self.inner.try_decode(tokens)
-        }
-        fn vocab_size(&self) -> u32 {
-            self.inner.vocab_size()
-        }
-        fn bos_token_id(&self) -> TokenId {
-            self.inner.bos_token_id()
-        }
-        fn eos_token_id(&self) -> TokenId {
-            self.inner.eos_token_id()
-        }
-        fn pad_token_id(&self) -> TokenId {
-            self.inner.pad_token_id()
-        }
-        fn create_decoder(&self) -> Box<dyn IncrementalDecoder> {
-            self.inner.create_decoder()
-        }
-    }
-
-    #[test]
-    fn test_stop_scan_decodes_incrementally_not_quadratically() {
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let decode_calls = Arc::new(AtomicUsize::new(0));
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(CountingDecodeTokenizer {
-                inner: SimpleTokenizer::new(),
-                decode_calls: decode_calls.clone(),
-            }),
-            scheduler,
-            Box::new(ConstantTokenExecutor { token: 37 }), // 'A'
-        )
-        .unwrap();
-        engine
-            .submit_request(
-                "hi",
-                GenerationParams {
-                    max_tokens: 20,
-                    stop: vec!["ZZZ".to_string()],
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].output_tokens.len(), 20);
-
-        // 旧实现每步 try_decode 整个前缀：约 20*21/2 = 210 次。
-        // 增量实现只在请求结束时 decode 输入/输出各一次。
-        let calls = decode_calls.load(Ordering::Relaxed);
-        assert!(calls <= 4, "stop 扫描不应每步全量 decode，实际 {calls} 次");
-    }
-
-    #[test]
-    fn test_stop_sequence_hit_on_max_tokens_boundary_truncates() {
-        // 回归：stop 命中与 max_tokens 到达发生在同一 step。update_sequences
-        // 先把请求移入 completed_requests，旧实现只在 prefill/decode 中查找，
-        // 于是 stop 文本泄漏、finish_reason 变成 Length。
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            // 第 2 步输出 'B'，文本 "AB" 命中 stop，同时 max_tokens=2 到达。
-            Box::new(SequenceExecutor::new(vec![37, 38])),
-        )
-        .unwrap();
-        engine
-            .submit_request(
-                "hi",
-                GenerationParams {
-                    max_tokens: 2,
-                    stop: vec!["AB".to_string()],
-                    logprobs: None,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        let result = &completed[0];
-        assert!(result.success);
-        assert!(result.output_tokens.is_empty(), "stop 文本必须被截断");
-        assert_eq!(result.output_text, "");
-        assert_eq!(result.finish_reason, Some(FinishReason::Stop));
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_tokens_before_char_uses_byte_offset_for_unicode() {
-        // tokens: 好(0), A(1), B(2)；"好" 占 3 字节。
-        // `str::find("AB")` 在 "好AB" 中返回字节偏移 3，应只保留第一个 token。
-        let tokens = vec![0u32, 1, 2];
-        let tokenizer = FixedSegmentTokenizer;
-        let keep = tokens_before_char(&tokens, &tokenizer, "好".len());
-        assert_eq!(keep, 1, "only the first token (好) should be kept");
-    }
-
-    #[test]
-    fn test_stop_sequence_unicode_byte_offset_end_to_end() {
-        // 输出 好AB，stop="AB"：按字节偏移截断后最终输出应为 "好"，
-        // finish_reason="stop"（修复前会保留 stop 序列 "AB"）。
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config,
-            Box::new(FixedSegmentTokenizer),
-            scheduler,
-            // 逐 token 输出 0(好), 1(A), 2(B)
-            Box::new(SequenceExecutor::new(vec![0, 1, 2])),
-        )
-        .unwrap();
-        engine
-            .submit_request(
-                "hi",
-                GenerationParams {
-                    max_tokens: 10,
-                    stop: vec!["AB".to_string()],
-                    logprobs: None,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        let result = &completed[0];
-        assert!(result.success);
-        assert_eq!(result.output_text, "好");
-        assert_eq!(result.finish_reason, Some(FinishReason::Stop));
-        assert!(!engine.has_pending_work());
-    }
-
-    #[test]
-    fn test_stop_sequence_unmatched_reports_length() {
-        // PSERV-105：stop 序列未命中时，请求照常以 max_tokens 截断结束（Length）。
-        let config = create_test_config();
-        let scheduler = Scheduler::new(config.clone());
-        let mut engine = InferenceEngine::with_components(
-            config.clone(),
-            Box::new(SimpleTokenizer::new()),
-            scheduler,
-            Box::new(ConstantTokenExecutor { token: 37 }), // 'A' A A ...
-        )
-        .unwrap();
-        engine
-            .submit_request(
-                "hi",
-                GenerationParams {
-                    max_tokens: 3,
-                    stop: vec!["Z".to_string()], // 永不出现
-                    logprobs: None,
-                    ..GenerationParams::default()
-                },
-            )
-            .unwrap();
-        let completed = engine.run();
-        assert_eq!(completed.len(), 1);
-        assert!(completed[0].success);
-        assert_eq!(completed[0].output_text, "AAA");
-        assert_eq!(completed[0].finish_reason, Some(FinishReason::Length));
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

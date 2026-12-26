@@ -2437,3 +2437,113 @@ async fn test_stop_inside_token_piece_excludes_stop_sequence() {
     assert_eq!(unary, "ab");
     assert_eq!(streamed, unary);
 }
+
+#[tokio::test]
+async fn test_streaming_multi_token_stop_does_not_leak_prefix() {
+    // 多字符 stop="AB" 跨越两个独立 token（SimpleTokenizer 逐字符即时吐字）：
+    // 生成 A, A, B 时，尾部滞留窗口必须压住第 2 个 'A' 直到确认不会组成 "AB"，
+    // 流式输出必须等于非流式输出 "A"，不得提前泄漏 "AA"。
+    let config = create_test_config();
+    let make_app = || {
+        let engine = InferenceEngine::with_components(
+            config.clone(),
+            Box::new(SimpleTokenizer::new()),
+            Scheduler::new(config.clone()),
+            Box::new(SequenceExecutor::new(vec![37, 37, 38])), // A, A, B
+        )
+        .unwrap();
+        create_router_with_engine(config.clone(), engine).unwrap()
+    };
+    let (streamed, sreason) = completions_text(make_app(), true, "AB").await;
+    let (unary, ureason) = completions_text(make_app(), false, "AB").await;
+
+    assert_eq!(unary, "A");
+    assert_eq!(streamed, unary, "多 token stop 不得向 SSE 提前泄漏前缀");
+    assert_eq!(sreason.as_deref(), Some("stop"));
+    assert_eq!(ureason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn test_holdback_decoder_stop_revealed_on_max_tokens_finish() {
+    // 滞后解码器在 max_tokens=2 到达时 finish() 才吐出第 2 个 token "cd"：
+    // 统一 OutputStreamState 在 finish() 阶段仍能检测并截断 stop="cd"，
+    // 返回 finish_reason="stop" 且两侧文本均为 "ab"。
+    let config = create_test_config();
+    let make_app = || {
+        let engine = InferenceEngine::with_components(
+            config.clone(),
+            Box::new(HoldbackTokenizer),
+            Scheduler::new(config.clone()),
+            Box::new(SequenceExecutor::new(vec![1, 2])), // "ab", "cd"
+        )
+        .unwrap();
+        create_router_with_engine(config.clone(), engine).unwrap()
+    };
+
+    let run = |stream: bool| {
+        let app = make_app();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "test-model",
+                                "prompt": "hi",
+                                "max_tokens": 2,
+                                "stop": "cd",
+                                "stream": stream
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            if stream {
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                let mut text = String::new();
+                let mut reason = None;
+                for line in body.lines() {
+                    let Some(data) = line.strip_prefix("data: ") else {
+                        continue;
+                    };
+                    if data == "[DONE]" {
+                        break;
+                    }
+                    let payload: Value = serde_json::from_str(data).unwrap();
+                    let choice = &payload["choices"][0];
+                    if choice["finish_reason"].is_null() {
+                        text.push_str(choice["text"].as_str().unwrap());
+                    } else {
+                        reason = Some(choice["finish_reason"].as_str().unwrap().to_string());
+                    }
+                }
+                (text, reason)
+            } else {
+                let json: Value = serde_json::from_slice(&body).unwrap();
+                (
+                    json["choices"][0]["text"].as_str().unwrap().to_string(),
+                    Some(
+                        json["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+    };
+
+    let (streamed, sreason) = run(true).await;
+    let (unary, ureason) = run(false).await;
+    assert_eq!(unary, "ab");
+    assert_eq!(streamed, unary);
+    assert_eq!(sreason.as_deref(), Some("stop"));
+    assert_eq!(ureason.as_deref(), Some("stop"));
+}

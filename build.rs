@@ -49,12 +49,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ROOT");
 
-    let Ok(dir) = env::var("TINY_LLM_DIR") else {
-        println!(
-            "cargo:warning=paged-serving: 未设置 TINY_LLM_DIR，跳过 tiny-llm 静态库链接。\
-             设置它指向 tiny-llm 的 build 目录以启用真实后端。"
-        );
+    // 仅在启用 `tiny-llm` feature 时才需要链接静态库；默认 CPU 构建直接跳过，
+    // 避免每次构建都刷出无关 warning。
+    if env::var_os("CARGO_FEATURE_TINY_LLM").is_none() {
         return;
+    }
+
+    let Ok(dir) = env::var("TINY_LLM_DIR") else {
+        eprintln!(
+            "error: 启用 `--features tiny-llm` 时必须设置 TINY_LLM_DIR 指向包含 \
+             libtiny_llm.a 的 tiny-llm 构建目录（例如 TINY_LLM_DIR=../tiny-llm/build）"
+        );
+        std::process::exit(1);
     };
 
     let build_dir = PathBuf::from(dir);
@@ -66,11 +72,11 @@ fn main() {
         println!("cargo:rerun-if-changed={}", spdlog_a.display());
     }
     if !lib_a.exists() {
-        println!(
-            "cargo:warning=paged-serving: TINY_LLM_DIR 下未找到 libtiny_llm.a（{}），跳过链接。",
+        eprintln!(
+            "error: TINY_LLM_DIR 下未找到 libtiny_llm.a（{}）；请先在 tiny-llm 仓完成 CMake 构建",
             lib_a.display()
         );
-        return;
+        std::process::exit(1);
     }
 
     println!("cargo:rustc-link-search=native={}", build_dir.display());
