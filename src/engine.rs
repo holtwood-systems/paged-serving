@@ -91,6 +91,11 @@ fn tokens_before_char(
         }
         if let Ok(segment) = tokenizer.try_decode(&[token]) {
             len += segment.len();
+            // stop 起点落在本 token 解码文本内部：token 不可分割，整枚移除，
+            // 否则 stop 序列会随该 token 残留到输出中（2026-12-26 修复）。
+            if len > byte_offset {
+                return i;
+            }
         }
     }
     tokens.len()

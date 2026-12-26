@@ -4,8 +4,8 @@ use http_body_util::BodyExt;
 use paged_serving::{
     create_router, create_router_with_engine, create_router_with_engine_and_shutdown,
     test_utils::{AlwaysFailExecutor, ConstantTokenExecutor, SequenceExecutor},
-    EngineConfig, EngineError, ExecutionBatch, ExecutionOutput, GPUExecutorTrait, InferenceEngine,
-    Scheduler, ServingConfig, SimpleTokenizer, TokenizerTrait,
+    EngineConfig, EngineError, ExecutionBatch, ExecutionOutput, GPUExecutorTrait,
+    IncrementalDecoder, InferenceEngine, Scheduler, ServingConfig, SimpleTokenizer, TokenizerTrait,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2214,4 +2214,226 @@ async fn test_oversized_prompt_gets_error_and_server_stays_responsive() {
         .unwrap();
     let response = app.oneshot(ok_request).await.expect("服务应保持可用");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// 延迟解码器下的流式 stop 一致性探针（2026-12-26）
+// ---------------------------------------------------------------------------
+
+/// 测试 tokenizer：token 1..=4 分别解码为多字符片段 "ab"/"cd"/"ef"/"gh"，
+/// 其余按单字符处理。增量解码器模拟真实 BPE 解码器的合并保守性：
+/// `push(tN)` 只确认并输出 piece(t_{N-1})（滞后一个 token），
+/// `finish()` 按 HuggingFaceStreamDecoder 语义冲刷
+/// `decode(全部已 push tokens) - 已输出前缀`。
+struct HoldbackTokenizer;
+
+#[derive(Default)]
+struct HoldbackDecoder {
+    pushed: Vec<paged_serving::TokenId>,
+    emitted: String,
+    pending: Option<String>,
+}
+
+fn probe_piece(token: paged_serving::TokenId) -> Option<&'static str> {
+    match token {
+        1 => Some("ab"),
+        2 => Some("cd"),
+        3 => Some("ef"),
+        4 => Some("gh"),
+        _ => None,
+    }
+}
+
+impl IncrementalDecoder for HoldbackDecoder {
+    fn push(&mut self, token: paged_serving::TokenId) -> Result<Option<String>, String> {
+        self.pushed.push(token);
+        let current = probe_piece(token).map(str::to_string).unwrap_or_else(|| {
+            char::from_u32(token)
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        });
+        let ready = self.pending.replace(current);
+        if let Some(piece) = &ready {
+            self.emitted.push_str(piece);
+        }
+        Ok(ready)
+    }
+
+    fn finish(&mut self) -> Result<Option<String>, String> {
+        // 与 HuggingFaceStreamDecoder 相同的一次性 decode - 已发射前缀语义
+        let full: String = self
+            .pushed
+            .iter()
+            .filter_map(|&t| {
+                probe_piece(t)
+                    .map(str::to_string)
+                    .or_else(|| char::from_u32(t).map(|c| c.to_string()))
+            })
+            .collect();
+        let tail = full
+            .strip_prefix(&self.emitted)
+            .ok_or_else(|| "emitted is not a prefix".to_string())?;
+        if tail.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(tail.to_string()))
+        }
+    }
+}
+
+impl paged_serving::tokenizer::TokenizerTrait for HoldbackTokenizer {
+    fn try_encode(&self, text: &str) -> Result<Vec<paged_serving::TokenId>, String> {
+        Ok(text.chars().map(|c| c as u32).collect())
+    }
+    fn try_decode(&self, tokens: &[paged_serving::TokenId]) -> Result<String, String> {
+        let mut out = String::new();
+        for &t in tokens {
+            if let Some(piece) = probe_piece(t) {
+                out.push_str(piece);
+            } else if let Some(c) = char::from_u32(t) {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+    fn vocab_size(&self) -> u32 {
+        1024
+    }
+    fn bos_token_id(&self) -> paged_serving::TokenId {
+        1000
+    }
+    fn eos_token_id(&self) -> paged_serving::TokenId {
+        999
+    }
+    fn pad_token_id(&self) -> paged_serving::TokenId {
+        998
+    }
+    fn create_decoder(&self) -> Box<dyn IncrementalDecoder> {
+        Box::new(HoldbackDecoder::default())
+    }
+}
+
+async fn completions_text(app: axum::Router, stream: bool, stop: &str) -> (String, Option<String>) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "prompt": "hi",
+                        "max_tokens": 10,
+                        "stop": stop,
+                        "stream": stream
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    if stream {
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let mut text = String::new();
+        let mut reason = None;
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break;
+            }
+            let payload: Value = serde_json::from_str(data).unwrap();
+            let choice = &payload["choices"][0];
+            if choice["finish_reason"].is_null() {
+                text.push_str(choice["text"].as_str().unwrap());
+            } else {
+                reason = Some(choice["finish_reason"].as_str().unwrap().to_string());
+            }
+        }
+        (text, reason)
+    } else {
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        (
+            json["choices"][0]["text"].as_str().unwrap().to_string(),
+            Some(
+                json["choices"][0]["finish_reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            ),
+        )
+    }
+}
+
+#[tokio::test]
+async fn test_streaming_stop_consistency_with_holdback_decoder() {
+    // 生成 piece 序列 "ab","cd","ef","gh"（每步一个），stop="cd"。
+    // 延迟解码器下扫描滞后一个 token：step3 扫描文本变为 "abcd" 时命中。
+    // 截断应保留 piece(t1)="ab"；流式拼接必须与非流式一致且不含 stop。
+    let config = create_test_config();
+    let make_app = || {
+        let engine = InferenceEngine::with_components(
+            config.clone(),
+            Box::new(HoldbackTokenizer),
+            Scheduler::new(config.clone()),
+            Box::new(SequenceExecutor::new(vec![1, 2, 3, 4])),
+        )
+        .unwrap();
+        create_router_with_engine(config.clone(), engine).unwrap()
+    };
+    let (streamed, stream_reason) = completions_text(make_app(), true, "cd").await;
+    let (unary, unary_reason) = completions_text(make_app(), false, "cd").await;
+
+    assert!(
+        !unary.contains("cd"),
+        "unary must not contain stop sequence, got {unary:?}"
+    );
+    assert!(
+        !streamed.contains("cd"),
+        "streamed must not contain stop sequence, got {streamed:?}"
+    );
+    assert_eq!(
+        streamed, unary,
+        "stream concatenation must equal unary text"
+    );
+    assert_eq!(stream_reason.as_deref(), Some("stop"));
+    assert_eq!(unary_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn test_stop_inside_token_piece_excludes_stop_sequence() {
+    // stop="d" 落在 piece(t2)="cd" 内部（offset 3）。保守语义要求
+    // 移除跨界 token——unary 输出绝不允许残留 stop 序列本身。
+    let config = create_test_config();
+    let make_app = || {
+        let engine = InferenceEngine::with_components(
+            config.clone(),
+            Box::new(HoldbackTokenizer),
+            Scheduler::new(config.clone()),
+            Box::new(SequenceExecutor::new(vec![1, 2, 3, 4])),
+        )
+        .unwrap();
+        create_router_with_engine(config.clone(), engine).unwrap()
+    };
+    let (unary, reason) = completions_text(make_app(), false, "d").await;
+    let (streamed, sreason) = completions_text(make_app(), true, "d").await;
+
+    assert!(
+        !unary.contains('d'),
+        "unary must not contain stop sequence, got {unary:?}"
+    );
+    assert!(
+        !streamed.contains('d'),
+        "streamed must not contain stop, got {streamed:?}"
+    );
+    assert_eq!(reason.as_deref(), Some("stop"));
+    assert_eq!(sreason.as_deref(), Some("stop"));
+    // 跨界 token 整枚移除后两侧一致：piece(t1) 完整保留、piece(t2) 被排除
+    assert_eq!(unary, "ab");
+    assert_eq!(streamed, unary);
 }
