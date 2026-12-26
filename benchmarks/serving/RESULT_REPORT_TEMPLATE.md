@@ -36,7 +36,7 @@ SSE chunk 间隔写成 ITL。
 - 历史字段缺失：[seed/计划时间/dispatch 未采集及其影响，不补造]
 - 各后端的模型、量化、上下文上限、并发上限和启动参数。
 - W8A16、Q4_K_M、FP16 等非同量化只能叫完整路径对照，不能叫同量化性能比较。
-- 未实现的 KV 利用率采样、prefix cache、抢占或 chunked prefill 不得用推测补全。
+- KV 利用率采样未启用或零样本的 run 不得用推测补全；prefix cache、抢占或 chunked prefill 等未实现能力同理。
 - OOM、429、连接错误、token coverage 不足和未收敛重复必须保留。
 
 ## 完整复现

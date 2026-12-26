@@ -111,6 +111,16 @@ struct Args {
     /// model 字段（透传给 API，不影响路由）
     #[arg(long, default_value = "paged-serving")]
     model: String,
+
+    /// 启用服务端 KV 利用率采样：从 {base-url}/metrics 定时解析该指标名
+    /// （如 paged_engine_kv_utilization）。缺省不采样——loadgen 是跨引擎工具，
+    /// 传入即断言被测端暴露该指标，此时缺失本身计为异常。
+    #[arg(long)]
+    kv_metric_name: Option<String>,
+
+    /// KV 利用率采样间隔（毫秒）
+    #[arg(long, default_value_t = 500)]
+    kv_sample_interval_ms: u64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -231,6 +241,30 @@ struct RunConfigSummary {
     tokenizer: Option<String>,
 }
 
+/// KV 利用率单点样本：相对测量起点的毫秒时间戳与瞬时值。
+#[derive(Serialize)]
+struct KvSample {
+    t_ms: f64,
+    value: f64,
+}
+
+/// KV 利用率采样汇总。三类结果分别计数：成功解析样本数、传输层失败
+/// （连接失败/非 200/响应体读取失败）、200 但指标缺失——后者在 opt-in
+/// 语义下意味着服务端回归，不能与传输失败混为一谈。
+#[derive(Serialize)]
+struct KvUtilizationSummary {
+    metric_name: String,
+    sample_interval_ms: u64,
+    samples: usize,
+    failed_polls: usize,
+    missing_metric_polls: usize,
+    mean: Option<f64>,
+    max: Option<f64>,
+    p95: Option<f64>,
+    /// 原始序列文件路径（kv_series.jsonl）；统计可重算，原始序列不可再生。
+    series_path: String,
+}
+
 #[derive(Serialize)]
 struct RunSummary {
     schema_version: u32,
@@ -245,6 +279,10 @@ struct RunSummary {
     completion_tokens: TokenSummary,
     throughput: ThroughputSummary,
     errors: BTreeMap<String, usize>,
+    /// schema v1 可选扩展：仅在 --kv-metric-name 启用采样时存在；
+    /// 历史记录缺字段按未采集解释，禁止回填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_utilization: Option<KvUtilizationSummary>,
 }
 
 fn failure_record(
@@ -685,7 +723,155 @@ fn build_summary(records: &[RequestRecord], wall_secs: f64, args: &Args) -> RunS
             },
         },
         errors: error_counts,
+        kv_utilization: None,
     }
+}
+
+/// 从 Prometheus 文本中精确提取无标签指标值。
+/// 只匹配首 token 与指标名完全相等的行；带标签的 `name{...}` 行不匹配
+/// （多序列语义不明，paged_engine_kv_utilization 本身无标签）。
+fn extract_metric_value(text: &str, metric_name: &str) -> Option<f64> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(metric_name) {
+            return parts.next().and_then(|v| v.parse::<f64>().ok());
+        }
+    }
+    None
+}
+
+/// 测量窗口内后台采样 /metrics 的任务。采样器只观察不参与负载：
+/// 任何失败仅计数，不使 run 失败（沉默的采样缺口比显式零样本更危险）。
+#[allow(clippy::too_many_arguments)]
+async fn sample_kv_metrics(
+    client: reqwest::Client,
+    base_url: String,
+    metric_name: String,
+    interval: Duration,
+    stop: Arc<AtomicBool>,
+    series: Arc<std::sync::Mutex<Vec<KvSample>>>,
+    failed_polls: Arc<AtomicUsize>,
+    missing_polls: Arc<AtomicUsize>,
+    start: Instant,
+) {
+    let url = format!("{}/metrics", base_url.trim_end_matches('/'));
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(text) => match extract_metric_value(&text, &metric_name) {
+                    Some(value) => series.lock().unwrap().push(KvSample {
+                        t_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        value,
+                    }),
+                    None => {
+                        missing_polls.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                Err(_) => {
+                    failed_polls.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            _ => {
+                failed_polls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// KV 采样共享状态；main 在 opt-in 时构造，两个负载模式分支复用。
+type KvSamplingState = (
+    String,
+    Arc<AtomicBool>,
+    Arc<std::sync::Mutex<Vec<KvSample>>>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+);
+
+fn new_kv_sampling_state(metric_name: String) -> KvSamplingState {
+    (
+        metric_name,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
+fn spawn_kv_sampler(
+    state: &KvSamplingState,
+    client: &reqwest::Client,
+    args: &Args,
+    measure_start: Instant,
+) -> tokio::task::JoinHandle<()> {
+    let (metric, stop, series, failed, missing) = state;
+    tokio::spawn(sample_kv_metrics(
+        client.clone(),
+        args.base_url.clone(),
+        metric.clone(),
+        Duration::from_millis(args.kv_sample_interval_ms),
+        stop.clone(),
+        series.clone(),
+        failed.clone(),
+        missing.clone(),
+        measure_start,
+    ))
+}
+
+/// per_request.jsonl → per_request.kv_series.jsonl（去扩展名后拼接）。
+fn kv_series_path(request_path: &str) -> PathBuf {
+    let path = Path::new(request_path);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(format!("{stem}.kv_series.jsonl"))
+}
+
+fn write_kv_series(path: &Path, samples: &[KvSample]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut out = String::new();
+    for sample in samples {
+        out.push_str(&serde_json::to_string(sample)?);
+        out.push('\n');
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn build_kv_utilization_summary(
+    state: &KvSamplingState,
+    args: &Args,
+) -> Result<KvUtilizationSummary, Box<dyn std::error::Error>> {
+    let (metric, _, series, failed, missing) = state;
+    let samples = series.lock().unwrap();
+    let series_path = kv_series_path(&args.out);
+    write_kv_series(&series_path, &samples)?;
+    let mut values: Vec<f64> = samples.iter().map(|s| s.value).collect();
+    values.sort_by(f64::total_cmp);
+    Ok(KvUtilizationSummary {
+        metric_name: metric.clone(),
+        sample_interval_ms: args.kv_sample_interval_ms,
+        samples: values.len(),
+        failed_polls: failed.load(Ordering::Relaxed),
+        missing_metric_polls: missing.load(Ordering::Relaxed),
+        mean: (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64),
+        max: values.last().copied(),
+        p95: percentile(&values, 95.0),
+        series_path: series_path.to_string_lossy().into_owned(),
+    })
 }
 
 fn print_summary(summary: &RunSummary) {
@@ -742,6 +928,17 @@ fn print_summary(summary: &RunSummary) {
             "吞吐: tok/s 不可用（token 计数覆盖不足）| {:.2} req/s",
             summary.throughput.successful_requests_per_second
         ),
+    }
+    if let Some(kv) = &summary.kv_utilization {
+        println!(
+            "KV 利用率 mean/max/p95: {} / {} / {}（n={}，传输失败 {}，指标缺失 {}）",
+            fmt(kv.mean),
+            fmt(kv.max),
+            fmt(kv.p95),
+            kv.samples,
+            kv.failed_polls,
+            kv.missing_metric_polls
+        );
     }
 }
 
@@ -841,6 +1038,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let measured_count = Arc::new(AtomicUsize::new(0));
 
+    // KV 利用率采样为 opt-in：传入 --kv-metric-name 即断言被测端暴露该指标。
+    let kv_sampling = args.kv_metric_name.clone().map(new_kv_sampling_state);
+    let mut kv_handle: Option<tokio::task::JoinHandle<()>> = None;
+
     let wall = if args.mode == "closed" {
         // warmup 阶段：闭环跑 warmup_secs，结果丢弃。
         if args.warmup_secs > 0 {
@@ -881,6 +1082,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("warmup 完成（{}s），开始测量窗口", args.warmup_secs);
         }
         let measure_start = Instant::now();
+        if let Some(state) = &kv_sampling {
+            kv_handle = Some(spawn_kv_sampler(state, &client, &args, measure_start));
+        }
 
         // 测量阶段：闭环直到完成 args.requests 个请求。
         let mut handles = Vec::new();
@@ -964,6 +1168,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("warmup 完成（{}s），开始测量窗口", args.warmup_secs);
         }
         let measure_start = Instant::now();
+        if let Some(state) = &kv_sampling {
+            kv_handle = Some(spawn_kv_sampler(state, &client, &args, measure_start));
+        }
         let mut rng = StdRng::seed_from_u64(seed);
         let mut scheduled_offset = Duration::ZERO;
 
@@ -1002,9 +1209,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         measure_start.elapsed().as_secs_f64()
     };
 
+    // 测量窗口结束：停采样并落盘原始序列。采样异常不影响 run 成败。
+    if let Some((_, stop, _, _, _)) = &kv_sampling {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if let Some(handle) = kv_handle {
+        handle.await?;
+    }
+    let kv_utilization = match &kv_sampling {
+        Some(state) => Some(build_kv_utilization_summary(state, &args)?),
+        None => None,
+    };
+
     let recs = finalize_records(&records);
     write_records(&args.out, &recs)?;
-    let summary = build_summary(&recs, wall, &args);
+    let mut summary = build_summary(&recs, wall, &args);
+    summary.kv_utilization = kv_utilization;
     let summary_path = args
         .summary_out
         .as_deref()
@@ -1060,6 +1280,8 @@ mod tests {
             tokenizer: None,
             engine: "paged-serving".to_string(),
             model: "test-model".to_string(),
+            kv_metric_name: None,
+            kv_sample_interval_ms: 500,
         }
     }
 
@@ -1784,5 +2006,186 @@ mod tests {
 
         assert_eq!(first_intervals, second_intervals);
         assert!(first_intervals.iter().all(|interval| *interval > 0.0));
+    }
+
+    #[test]
+    fn extract_metric_value_matches_exact_unlabeled_line() {
+        let text = "# HELP paged_engine_kv_utilization doc\n\
+            # TYPE paged_engine_kv_utilization gauge\n\
+            paged_engine_kv_utilization 0.42\n\
+            other_metric 1\n";
+        assert_eq!(
+            extract_metric_value(text, "paged_engine_kv_utilization"),
+            Some(0.42)
+        );
+        assert_eq!(extract_metric_value(text, "other_metric"), Some(1.0));
+        assert_eq!(extract_metric_value(text, "absent"), None);
+        // 带标签行不匹配：多序列语义不明，按缺失处理
+        let labeled = "paged_engine_kv_utilization{shard=\"0\"} 0.5\n";
+        assert_eq!(
+            extract_metric_value(labeled, "paged_engine_kv_utilization"),
+            None
+        );
+        assert_eq!(extract_metric_value("m abc\n", "m"), None);
+    }
+
+    #[test]
+    fn kv_series_path_strips_jsonl_extension() {
+        assert_eq!(
+            kv_series_path("out/per_request.jsonl"),
+            Path::new("out").join("per_request.kv_series.jsonl")
+        );
+        assert_eq!(
+            kv_series_path("per_request.jsonl"),
+            Path::new("").join("per_request.kv_series.jsonl")
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_sampler_records_series_and_counts_missing_metric() {
+        use axum::{routing::get, Router};
+        // mode 0：暴露指标；mode 1：200 但指标缺失
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_handler = mode.clone();
+        let app = Router::new().route(
+            "/metrics",
+            get(move || {
+                let mode = mode_handler.clone();
+                async move {
+                    match mode.load(Ordering::Relaxed) {
+                        0 => "paged_engine_kv_utilization 0.5\n".to_string(),
+                        _ => "# HELP other\nunrelated 1\n".to_string(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let series = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let missing = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let handle = tokio::spawn(sample_kv_metrics(
+            reqwest::Client::new(),
+            format!("http://{addr}"),
+            "paged_engine_kv_utilization".to_string(),
+            Duration::from_millis(20),
+            stop.clone(),
+            series.clone(),
+            failed.clone(),
+            missing.clone(),
+            start,
+        ));
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        mode.store(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        stop.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        let samples = series.lock().unwrap();
+        assert!(
+            samples.len() >= 3,
+            "20ms 间隔跑 110ms 至少 3 个样本，实际 {}",
+            samples.len()
+        );
+        assert!(samples.iter().all(|s| s.value == 0.5));
+        assert!(samples.iter().all(|s| s.t_ms >= 0.0));
+        assert!(
+            missing.load(Ordering::Relaxed) >= 1,
+            "指标缺失期应计数 missing"
+        );
+        assert_eq!(failed.load(Ordering::Relaxed), 0, "服务在线不应有传输失败");
+    }
+
+    #[tokio::test]
+    async fn kv_sampler_counts_transport_failures() {
+        // bind 后立即释放得到一个关闭端口，连接必然失败
+        let addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            addr
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let series = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let missing = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let handle = tokio::spawn(sample_kv_metrics(
+            reqwest::Client::new(),
+            format!("http://{addr}"),
+            "paged_engine_kv_utilization".to_string(),
+            Duration::from_millis(20),
+            stop.clone(),
+            series.clone(),
+            failed.clone(),
+            missing.clone(),
+            start,
+        ));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        stop.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(
+            failed.load(Ordering::Relaxed) >= 1,
+            "关闭端口应计入传输失败"
+        );
+        assert!(series.lock().unwrap().is_empty());
+        assert_eq!(missing.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn kv_utilization_summary_writes_series_and_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "loadgen-kv-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut args = test_args();
+        args.out = dir.join("per_request.jsonl").to_string_lossy().into_owned();
+        args.kv_metric_name = Some("paged_engine_kv_utilization".to_string());
+
+        let state = new_kv_sampling_state("paged_engine_kv_utilization".to_string());
+        {
+            let mut series = state.2.lock().unwrap();
+            series.push(KvSample {
+                t_ms: 0.0,
+                value: 0.1,
+            });
+            series.push(KvSample {
+                t_ms: 500.0,
+                value: 0.9,
+            });
+            series.push(KvSample {
+                t_ms: 1000.0,
+                value: 0.5,
+            });
+        }
+        state.3.fetch_add(2, Ordering::Relaxed);
+        state.4.fetch_add(1, Ordering::Relaxed);
+
+        let summary = build_kv_utilization_summary(&state, &args).unwrap();
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.failed_polls, 2);
+        assert_eq!(summary.missing_metric_polls, 1);
+        assert_eq!(summary.max, Some(0.9));
+        assert!((summary.mean.unwrap() - 0.5).abs() < 1e-9);
+        assert!(summary.series_path.ends_with("per_request.kv_series.jsonl"));
+
+        // 原始序列落盘且逐行可解析、顺序保持采样顺序（不重排）
+        let body = std::fs::read_to_string(&summary.series_path).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["t_ms"], 0.0);
+        assert_eq!(first["value"], 0.1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

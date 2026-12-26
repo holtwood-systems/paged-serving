@@ -201,6 +201,12 @@ run_one() { # $1=mode $2=param(并发或速率) $3=dataset $4=repeat
   fi
   local -a tokenizer_args=()
   if [[ -n "$TOKENIZER" ]]; then tokenizer_args=(--tokenizer "$TOKENIZER"); fi
+  # KV 利用率采样为 opt-in：只有 paged-serving 暴露 paged_engine_kv_utilization，
+  # 异引擎 run 不传（语义不适用，而非采集失败）。
+  local -a kv_args=()
+  if [[ "$ENGINE" == "paged-serving" ]]; then
+    kv_args=(--kv-metric-name paged_engine_kv_utilization)
+  fi
 
   python3 - "$dir/run_metadata.json" "$ENGINE" "$ENGINE_COMMIT" "$ENGINE_DIRTY" "$API_MODEL" \
     "$MODEL_PATH" "$MODEL_SHA256" "$BACKEND_QUANT" "$TOKENIZER" "$mode" "$param" "$ds" \
@@ -256,7 +262,7 @@ PY
     --dataset "$dsfile" --requests "$REQUESTS" --warmup-secs "$WARMUP" \
     --max-tokens "$MAX_TOKENS" --engine "$ENGINE" --model "$API_MODEL" \
     --out "$dir/per_request.jsonl" --summary-out "$dir/summary.json" \
-    "${tokenizer_args[@]}" "${seed_args[@]}" | tee "$dir/stdout.log"
+    "${tokenizer_args[@]}" "${seed_args[@]}" "${kv_args[@]}" | tee "$dir/stdout.log"
 }
 
 for ds in $DATASETS; do
