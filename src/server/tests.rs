@@ -204,8 +204,10 @@ impl Drop for LoopHarness {
 }
 
 fn spawn_loop(engine: InferenceEngine, config: EngineConfig) -> LoopHarness {
+    let tokenizer = engine.tokenizer();
     let (submit_tx, submit_rx) = mpsc::channel(SUBMISSION_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let readyz_shutdown_rx = shutdown_rx.clone();
     let engine_metrics = Arc::new(SharedEngineMetrics::default());
     let join = tokio::spawn(engine_loop(
         engine,
@@ -219,10 +221,11 @@ fn spawn_loop(engine: InferenceEngine, config: EngineConfig) -> LoopHarness {
     let state = Arc::new(AppState {
         config,
         submit_tx,
+        shutdown_rx: readyz_shutdown_rx,
         metrics: Arc::new(ServerMetrics::default()),
         engine_metrics: engine_metrics.clone(),
         response_counter: Arc::new(AtomicU64::new(1)),
-        tokenizer: Arc::new(SimpleTokenizer::without_special_tokens()),
+        tokenizer,
     });
     LoopHarness {
         state,

@@ -10,7 +10,7 @@ use crate::InferenceEngine;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub(super) const SUBMISSION_QUEUE_CAPACITY: usize = 1024;
@@ -52,9 +52,19 @@ pub(super) struct SharedEngineMetrics {
     pub(super) failed_requests: AtomicU64,
     pub(super) cancelled_requests: AtomicU64,
     pub(super) total_tokens_generated: AtomicU64,
+    pub(super) step_count: AtomicU64,
+    pub(super) step_duration_us_total: AtomicU64,
+    pub(super) last_step_duration_us: AtomicU64,
 }
 
 impl SharedEngineMetrics {
+    pub(super) fn record_step_duration(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.step_count.fetch_add(1, Ordering::Relaxed);
+        self.step_duration_us_total.fetch_add(us, Ordering::Relaxed);
+        self.last_step_duration_us.store(us, Ordering::Relaxed);
+    }
+
     pub(super) fn update(&self, metrics: &EngineMetrics) {
         self.active_sequences
             .store(metrics.active_sequences as u64, Ordering::Relaxed);
@@ -85,13 +95,22 @@ impl SharedEngineMetrics {
              # HELP paged_engine_cancelled_requests Candidates cancelled before completion, including client exit and shutdown.\n\
              # TYPE paged_engine_cancelled_requests counter\npaged_engine_cancelled_requests {}\n\
              # HELP paged_engine_tokens_generated_total Generated tokens from all terminal candidates, including failed or cancelled candidates.\n\
-             # TYPE paged_engine_tokens_generated_total counter\npaged_engine_tokens_generated_total {}\n",
+             # TYPE paged_engine_tokens_generated_total counter\npaged_engine_tokens_generated_total {}\n\
+             # HELP paged_engine_step_duration_seconds_sum Cumulative wall-clock duration of non-idle engine steps in seconds.\n\
+             # TYPE paged_engine_step_duration_seconds_sum counter\npaged_engine_step_duration_seconds_sum {:.6}\n\
+             # HELP paged_engine_step_duration_seconds_count Total number of non-idle engine steps executed.\n\
+             # TYPE paged_engine_step_duration_seconds_count counter\npaged_engine_step_duration_seconds_count {}\n\
+             # HELP paged_engine_last_step_duration_seconds Wall-clock duration of the most recent non-idle engine step in seconds.\n\
+             # TYPE paged_engine_last_step_duration_seconds gauge\npaged_engine_last_step_duration_seconds {:.6}\n",
             self.active_sequences.load(Ordering::Relaxed),
             (self.kv_utilization_bp.load(Ordering::Relaxed) as f64) / 10_000.0,
             self.completed_requests.load(Ordering::Relaxed),
             self.failed_requests.load(Ordering::Relaxed),
             self.cancelled_requests.load(Ordering::Relaxed),
             self.total_tokens_generated.load(Ordering::Relaxed),
+            (self.step_duration_us_total.load(Ordering::Relaxed) as f64) / 1_000_000.0,
+            self.step_count.load(Ordering::Relaxed),
+            (self.last_step_duration_us.load(Ordering::Relaxed) as f64) / 1_000_000.0,
         )
     }
 }
@@ -303,10 +322,11 @@ fn dispatch_completed(waiters: &mut HashMap<RequestId, Waiter>, completed: Vec<C
 pub(super) struct AppState {
     pub(super) config: EngineConfig,
     pub(super) submit_tx: mpsc::Sender<Submission>,
+    pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) metrics: Arc<ServerMetrics>,
     pub(super) engine_metrics: Arc<SharedEngineMetrics>,
     pub(super) response_counter: Arc<AtomicU64>,
-    /// 用于把 token id 解码为文本（logprobs 的 tokens 字段等）。
+    /// 与引擎共享的分词器句柄，用于解码 logprobs 的 tokens 字段等。
     pub(super) tokenizer: Arc<dyn TokenizerTrait>,
 }
 
@@ -466,7 +486,13 @@ pub(super) async fn engine_loop(
         cancel_flagged(&mut engine, &mut waiters, &shutdown_rx);
 
         let mut progressed = false;
-        match engine.step_events() {
+        let had_work = engine.has_pending_work();
+        let step_start = had_work.then(Instant::now);
+        let step_result = engine.step_events();
+        if let Some(started) = step_start {
+            engine_metrics.record_step_duration(started.elapsed());
+        }
+        match step_result {
             Ok(events) => {
                 let completed_len = events.completed.len();
                 let chunks_len = events.chunks.len();

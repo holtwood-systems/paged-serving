@@ -20,7 +20,7 @@
 | **请求吞吐** | 稳态窗口内 completed req/s | 均值 |
 | **成功率** | 完成（200 + `[DONE]`）/ 提交。失败归类：`timeout` / `http_429`（内存压力或并发上限的配置性拒绝，单独计数）/ `http_4xx` / `http_5xx` / `connection` / `stream_error`（SSE 内 error 载荷）/ `no_done`（流提前结束，即使已收到部分 chunk 也判失败——成功率不掺水） | 计数 |
 | **KV 利用率** | loadgen 经 `--kv-metric-name` 从 `{base-url}/metrics` 定时采样 `paged_engine_kv_utilization`（默认间隔 500ms，仅测量窗口内，warmup 不计）；原始时序入 `<out>.kv_series.jsonl`，summary 报告 mean/max/p95 与三类计数（样本/传输失败/指标缺失）。opt-in：异引擎 run 不启用，缺字段按未采集解释 | mean/max/p95 |
-| **调度延迟** | Criterion Mock 后端纯调度路径已经存在；服务侧 step duration 指标尚未接入 | 分布 / 待实现 |
+| **调度延迟** | Criterion Mock 后端纯调度路径已存在；服务侧 `/metrics` 已暴露非空闲步累计/末步耗时（`paged_engine_step_duration_seconds_{sum,count}`、`paged_engine_last_step_duration_seconds`），直方图分位数待按需扩展 | 均值 / 末步 |
 
 **completion_tokens 来源**：优先最终帧 `usage.completion_tokens`
 （`tokens_source="usage"`）；缺失且显式传入 `--tokenizer <tokenizer.json>` 时，

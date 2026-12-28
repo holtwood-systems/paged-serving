@@ -205,7 +205,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("Starting Paged-Serving");
-    info!("Configuration: {:?}", config);
+
+    // 先构建引擎，再用引擎生效后的 config 打印并传给 HTTP 层：
+    // 例如 tiny-llm 后端可能按显存容量 clamp max_batch_size/max_num_seqs，
+    // 这样启动日志与 AppState.config 始终与调度器实际生效值一致。
+    let engine = create_engine(config, args.backend, args.model_path.as_deref())?;
+    let config = engine.config().clone();
+    info!("Effective configuration: {:?}", config);
 
     println!("Paged-Serving");
     println!("===========");
@@ -215,8 +221,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Max batch size: {}", config.max_batch_size);
     println!("  Max sequences: {}", config.max_num_seqs);
     println!();
-
-    let engine = create_engine(config.clone(), args.backend, args.model_path.as_deref())?;
     println!(
         "Engine ready: backend={:?}, model_path={:?}, tokenizer={:?}",
         args.backend, args.model_path, config.tokenizer.kind

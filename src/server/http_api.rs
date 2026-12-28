@@ -12,7 +12,6 @@ use super::sse::{stream_response, stream_response_multi, StreamContext, StreamKi
 use super::templates::build_chat_prompt;
 use crate::config::EngineConfig;
 use crate::error::EngineError;
-use crate::tokenizer::{build_tokenizer, TokenizerTrait};
 use crate::types::GenerationParams;
 use crate::InferenceEngine;
 use axum::extract::rejection::JsonRejection;
@@ -68,9 +67,10 @@ pub fn create_router_with_engine_and_shutdown(
     engine: InferenceEngine,
 ) -> Result<(Router, watch::Sender<bool>), EngineError> {
     config.validate()?;
-    let tokenizer: Arc<dyn TokenizerTrait> = Arc::from(build_tokenizer(&config)?);
+    let tokenizer = engine.tokenizer();
     let (submit_tx, submit_rx) = mpsc::channel(SUBMISSION_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let readyz_shutdown_rx = shutdown_rx.clone();
     let engine_metrics = Arc::new(SharedEngineMetrics::default());
     let engine_metrics_loop = engine_metrics.clone();
     // 保活 sender 由引擎循环自身持有：通道只在显式 send(true) 时置位。
@@ -88,6 +88,7 @@ pub fn create_router_with_engine_and_shutdown(
     let state = Arc::new(AppState {
         config,
         submit_tx,
+        shutdown_rx: readyz_shutdown_rx,
         metrics: Arc::new(ServerMetrics::default()),
         engine_metrics,
         response_counter: Arc::new(AtomicU64::new(1)),
@@ -110,9 +111,9 @@ async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
-/// 就绪探针：仅当引擎循环仍在运行时返回 ready。
+/// 就绪探针：引擎循环运行中且未进入 graceful shutdown 时返回 ready。
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    if state.submit_tx.is_closed() {
+    if state.submit_tx.is_closed() || *state.shutdown_rx.borrow() {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "status": "not_ready" })),
@@ -259,121 +260,85 @@ async fn respond_generation(
         } else {
             stream_response_multi(ctx, streams, guards)
         }
-    } else if prepared.n == 1 {
-        let k = prepared.params.logprobs.unwrap_or(1);
-        match state
-            .generate(&prepared.prompt, prepared.params, inflight.outcome.clone())
-            .await
-        {
-            Ok(generated) => match kind {
-                StreamKind::Completion => {
-                    let logprobs = choice_logprobs(state, &generated, k);
-                    let response_usage = usage(&generated);
-                    Json(CompletionResponse {
-                        id: state.next_id(id_prefix),
-                        object: "text_completion",
-                        created: unix_timestamp(),
-                        model: prepared.model,
-                        choices: vec![CompletionChoice {
-                            text: generated.text,
-                            index: 0,
-                            finish_reason: generated.finish_reason,
-                            logprobs,
-                        }],
-                        usage: response_usage,
-                    })
-                    .into_response()
-                }
-                StreamKind::Chat => {
-                    let logprobs = choice_logprobs(state, &generated, k);
-                    let response_usage = usage(&generated);
-                    Json(ChatCompletionResponse {
-                        id: state.next_id(id_prefix),
-                        object: "chat.completion",
-                        created: unix_timestamp(),
-                        model: prepared.model,
-                        choices: vec![ChatCompletionChoice {
-                            index: 0,
-                            message: ChatMessage {
-                                role: "assistant".to_string(),
-                                content: generated.text,
-                            },
-                            finish_reason: generated.finish_reason,
-                            logprobs,
-                        }],
-                        usage: response_usage,
-                    })
-                    .into_response()
-                }
-            },
-            Err(err) => {
-                inflight.outcome.record_api_error(&err);
-                err.into_response()
-            }
-        }
     } else {
-        // 非流式 n>1：并行生成 n 个候选，响应含 n 个 choices
-        match generate_many(state, &prepared, &inflight.outcome).await {
-            Ok(generated) => {
-                match kind {
-                    StreamKind::Completion => {
-                        let response_usage = usage_multi(&generated);
-                        let k = prepared.params.logprobs.unwrap_or(1);
-                        Json(CompletionResponse {
-                            id: state.next_id(id_prefix),
-                            object: "text_completion",
-                            created: unix_timestamp(),
-                            model: prepared.model,
-                            choices: generated
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, g)| CompletionChoice {
-                                    text: g.text,
-                                    index: i as u32,
-                                    finish_reason: g.finish_reason,
-                                    logprobs: g.logprobs.as_ref().map(|lps| {
-                                        logprobs_output(lps, state.tokenizer.as_ref(), k)
-                                    }),
-                                })
-                                .collect(),
-                            usage: response_usage,
-                        })
-                        .into_response()
-                    }
-                    StreamKind::Chat => {
-                        let response_usage = usage_multi(&generated);
-                        let k = prepared.params.logprobs.unwrap_or(1);
-                        Json(ChatCompletionResponse {
-                            id: state.next_id(id_prefix),
-                            object: "chat.completion",
-                            created: unix_timestamp(),
-                            model: prepared.model,
-                            choices: generated
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, g)| ChatCompletionChoice {
-                                    index: i as u32,
-                                    message: ChatMessage {
-                                        role: "assistant".to_string(),
-                                        content: g.text,
-                                    },
-                                    finish_reason: g.finish_reason,
-                                    logprobs: g.logprobs.as_ref().map(|lps| {
-                                        logprobs_output(lps, state.tokenizer.as_ref(), k)
-                                    }),
-                                })
-                                .collect(),
-                            usage: response_usage,
-                        })
-                        .into_response()
-                    }
-                }
+        let k = prepared.params.logprobs.unwrap_or(1);
+        let generated = if prepared.n == 1 {
+            state
+                .generate(&prepared.prompt, prepared.params, inflight.outcome.clone())
+                .await
+                .map(|g| vec![g])
+        } else {
+            // 非流式 n>1：并行生成 n 个候选，响应含 n 个 choices
+            generate_many(state, &prepared, &inflight.outcome).await
+        };
+        match generated {
+            Ok(results) => {
+                build_generation_response(state, kind, id_prefix, prepared.model, k, results)
             }
             Err(err) => {
                 inflight.outcome.record_api_error(&err);
                 err.into_response()
             }
         }
+    }
+}
+
+/// 统一构建非流式响应（n=1 与 n>1 共用同一序列化路径）。
+fn build_generation_response(
+    state: &Arc<AppState>,
+    kind: StreamKind,
+    id_prefix: &str,
+    model: String,
+    k: usize,
+    generated: Vec<GenerationResult>,
+) -> Response {
+    let response_usage = usage_multi(&generated);
+    match kind {
+        StreamKind::Completion => Json(CompletionResponse {
+            id: state.next_id(id_prefix),
+            object: "text_completion",
+            created: unix_timestamp(),
+            model,
+            choices: generated
+                .into_iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let logprobs = choice_logprobs(state, &g, k);
+                    CompletionChoice {
+                        text: g.text,
+                        index: i as u32,
+                        finish_reason: g.finish_reason,
+                        logprobs,
+                    }
+                })
+                .collect(),
+            usage: response_usage,
+        })
+        .into_response(),
+        StreamKind::Chat => Json(ChatCompletionResponse {
+            id: state.next_id(id_prefix),
+            object: "chat.completion",
+            created: unix_timestamp(),
+            model,
+            choices: generated
+                .into_iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let logprobs = choice_logprobs(state, &g, k);
+                    ChatCompletionChoice {
+                        index: i as u32,
+                        message: ChatMessage {
+                            role: "assistant".to_string(),
+                            content: g.text,
+                        },
+                        finish_reason: g.finish_reason,
+                        logprobs,
+                    }
+                })
+                .collect(),
+            usage: response_usage,
+        })
+        .into_response(),
     }
 }
 
@@ -543,12 +508,4 @@ async fn generate_many(
         }
     }
     Ok(generated)
-}
-
-fn usage(result: &GenerationResult) -> Usage {
-    Usage {
-        prompt_tokens: result.prompt_tokens,
-        completion_tokens: result.completion_tokens,
-        total_tokens: result.prompt_tokens + result.completion_tokens,
-    }
 }

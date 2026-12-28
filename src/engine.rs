@@ -59,6 +59,7 @@ use crate::types::{
     TokenId, TokenLogprobs,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// 本步为单个请求生成的文本片段：`(request_id, 解码文本, 该 token 的 logprob)`。
 pub type StepChunk = (RequestId, String, Option<TokenLogprobs>);
@@ -248,7 +249,7 @@ impl OutputStreamState {
 /// ```
 pub struct InferenceEngine {
     config: EngineConfig,
-    tokenizer: Box<dyn TokenizerTrait>,
+    tokenizer: Arc<dyn TokenizerTrait>,
     scheduler: Scheduler,
     execution_pipeline: BatchExecutionPipeline,
     /// 每请求输出流状态（单一增量解码器 + stop 尾部滞留检测），生命周期与请求一致。
@@ -285,7 +286,7 @@ impl InferenceEngine {
     pub fn new(config: EngineConfig) -> Result<Self, EngineError> {
         config.validate()?;
 
-        let tokenizer = build_tokenizer(&config)?;
+        let tokenizer: Arc<dyn TokenizerTrait> = Arc::from(build_tokenizer(&config)?);
         let vocab_size = tokenizer.vocab_size();
         let eos_token_id = tokenizer.eos_token_id();
 
@@ -327,6 +328,7 @@ impl InferenceEngine {
     ) -> Result<Self, EngineError> {
         config.validate()?;
 
+        let tokenizer: Arc<dyn TokenizerTrait> = Arc::from(tokenizer);
         let eos_token_id = tokenizer.eos_token_id();
         let backend_cap = gpu_executor.capabilities().max_batch_seqs;
         let execution_pipeline = BatchExecutionPipeline::new(gpu_executor, &config);
@@ -826,6 +828,12 @@ impl InferenceEngine {
     /// 获取配置
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// 共享引擎持有的分词器句柄，供 HTTP 层解码 logprobs 等输出，
+    /// 避免重复加载 `tokenizer.json` 或与注入的自定义分词器漂移。
+    pub(crate) fn tokenizer(&self) -> Arc<dyn TokenizerTrait> {
+        self.tokenizer.clone()
     }
 }
 

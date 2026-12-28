@@ -2547,3 +2547,187 @@ async fn test_holdback_decoder_stop_revealed_on_max_tokens_finish() {
     assert_eq!(sreason.as_deref(), Some("stop"));
     assert_eq!(ureason.as_deref(), Some("stop"));
 }
+
+/// 支持 logprobs 输出的测试执行器，用于验证 HTTP 层复用引擎注入的分词器。
+struct LogprobsSequenceExecutor {
+    tokens: Vec<paged_serving::TokenId>,
+    idx: usize,
+}
+
+impl GPUExecutorTrait for LogprobsSequenceExecutor {
+    fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
+        let mut next_tokens = Vec::with_capacity(batch.seq_ids.len());
+        let mut logprobs = Vec::with_capacity(batch.seq_ids.len());
+        for _ in &batch.seq_ids {
+            let tok = self.tokens[self.idx % self.tokens.len()];
+            self.idx += 1;
+            next_tokens.push(tok);
+            logprobs.push(Some(paged_serving::types::TokenLogprobs {
+                token: tok,
+                logprob: -0.25,
+                top_logprobs: vec![(tok, -0.25)],
+            }));
+        }
+        Ok(ExecutionOutput {
+            next_tokens,
+            seq_ids: batch.seq_ids.clone(),
+            logprobs,
+        })
+    }
+
+    fn capabilities(&self) -> paged_serving::gpu_executor::ExecutorCapabilities {
+        paged_serving::gpu_executor::ExecutorCapabilities {
+            logprobs: true,
+            ..paged_serving::gpu_executor::ExecutorCapabilities::GREEDY_ONLY
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_logprobs_uses_injected_engine_tokenizer() {
+    // 注入自定义 HoldbackTokenizer（token 1="ab", 2="cd"）而 config 保持默认 SimpleTokenizer；
+    // HTTP 层必须共享引擎的分词器，logprobs.tokens 应解码为 ["ab", "cd"] 而非 SimpleTokenizer 字符。
+    let config = create_test_config();
+    let engine = InferenceEngine::with_components(
+        config.clone(),
+        Box::new(HoldbackTokenizer),
+        Scheduler::new(config.clone()),
+        Box::new(LogprobsSequenceExecutor {
+            tokens: vec![1, 2],
+            idx: 0,
+        }),
+    )
+    .unwrap();
+    let app = create_router_with_engine(config, engine).unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "prompt": "hi",
+                        "max_tokens": 2,
+                        "logprobs": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["choices"][0]["text"], "abcd");
+    assert_eq!(
+        json["choices"][0]["logprobs"]["tokens"],
+        json!(["ab", "cd"]),
+        "HTTP logprobs 必须复用引擎持有的分词器"
+    );
+}
+
+#[tokio::test]
+async fn test_readyz_returns_503_immediately_on_shutdown() {
+    let config = create_test_config();
+    let engine = InferenceEngine::new(config.clone()).unwrap();
+    let (app, shutdown_tx) = create_router_with_engine_and_shutdown(config, engine).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let _ = shutdown_tx.send(true);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "not_ready");
+}
+
+#[tokio::test]
+async fn test_metrics_exposes_step_duration_after_generation() {
+    let config = create_test_config();
+    let engine = InferenceEngine::with_components(
+        config.clone(),
+        Box::new(SimpleTokenizer::new()),
+        Scheduler::new(config.clone()),
+        Box::new(SequenceExecutor::new(vec![37, 38, 39])),
+    )
+    .unwrap();
+    let app = create_router_with_engine(config, engine).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "prompt": "hi",
+                        "max_tokens": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let metrics_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let count: u64 = body
+        .lines()
+        .find_map(|l| l.strip_prefix("paged_engine_step_duration_seconds_count "))
+        .expect("missing paged_engine_step_duration_seconds_count")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        count >= 3,
+        "expected at least 3 non-idle steps, got {count}"
+    );
+    assert!(body.contains("paged_engine_step_duration_seconds_sum "));
+    assert!(body.contains("paged_engine_last_step_duration_seconds "));
+}
