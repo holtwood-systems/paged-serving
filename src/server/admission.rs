@@ -1,6 +1,6 @@
 use super::openai_types::{generation_result, ApiError, GenerationResult};
 use crate::config::EngineConfig;
-use crate::engine::EngineMetrics;
+use crate::engine::{EngineMetrics, StepChunk};
 use crate::error::EngineError;
 use crate::tokenizer::TokenizerTrait;
 use crate::types::{
@@ -290,10 +290,29 @@ pub(super) struct Admission {
 
 /// 引擎循环推送给等待 handler 的每请求事件。
 pub(super) enum RequestEvent {
-    /// 新生成的文本片段（每生成一个 token 推送一次）及该 token 的 logprob。
-    Chunk(String, Option<TokenLogprobs>),
+    /// 文本及每个 token 在这段文本中的字节偏移和 logprob。
+    Chunk(String, Vec<(usize, TokenLogprobs)>),
     /// 请求到达终态（成功、失败或取消）。
     Done(CompletedRequest),
+}
+
+// 同一步内每个请求只处理一次，因此同时释放的停止词候选片段连续出现。
+// 一组片段只占一个队列槽，避免在消费者有机会被调度前触发背压。
+pub(super) fn delivery_events(
+    chunks: Vec<StepChunk>,
+) -> impl Iterator<Item = (RequestId, RequestEvent)> {
+    let mut chunks = chunks.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let (id, mut text, lp) = chunks.next()?;
+        let mut logprobs: Vec<_> = lp.into_iter().map(|lp| (0, lp)).collect();
+        while let Some((_, piece, lp)) = chunks.next_if(|chunk| chunk.0 == id) {
+            if let Some(lp) = lp {
+                logprobs.push((text.len(), lp));
+            }
+            text.push_str(&piece);
+        }
+        Some((id, RequestEvent::Chunk(text, logprobs)))
+    })
 }
 
 /// 把到达终态的请求路由给其等待者（Done 事件）；对端已断开时静默丢弃。
@@ -425,7 +444,7 @@ pub(super) fn cancel_flagged(
     for id in flagged {
         engine.cancel_request_with_reason(id, reason);
     }
-    let (completed, _) = engine.collect_completed_requests();
+    let completed = engine.collect_completed_requests();
     dispatch_completed(waiters, completed);
 }
 
@@ -497,11 +516,11 @@ pub(super) async fn engine_loop(
                 let completed_len = events.completed.len();
                 let chunks_len = events.chunks.len();
                 let mut undeliverable: Vec<(RequestId, DeliveryError)> = Vec::new();
-                for (request_id, chunk, logprobs) in events.chunks {
+                for (request_id, event) in delivery_events(events.chunks) {
                     if let Some(waiter) = waiters.get_mut(&request_id) {
                         if let Some(tx) = &waiter.events.chunks {
                             if waiter.delivery_error.is_none() {
-                                match tx.try_send(RequestEvent::Chunk(chunk, logprobs)) {
+                                match tx.try_send(event) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
                                         waiter.delivery_error = Some(DeliveryError::SlowConsumer);
@@ -532,7 +551,7 @@ pub(super) async fn engine_loop(
                 }
                 dispatch_completed(&mut waiters, events.completed);
                 // 取消后可能已无 pending work；必须当步派发，不能等待下一次提交。
-                let (cancelled, _) = engine.collect_completed_requests();
+                let cancelled = engine.collect_completed_requests();
                 dispatch_completed(&mut waiters, cancelled);
                 // 有请求到达终态、生成过 token 片段、或仍有序列在途（执行中）
                 // 即视为有进展（后两者覆盖"解码 token 落到空文本"的边界）
@@ -562,7 +581,7 @@ pub(super) async fn engine_loop(
                 engine.fail_pending_requests("request 因 KV 预算/块不足永远无法启动");
                 // 立即把失败终态排出并路由：若留到下一轮，循环会在
                 // has_pending_work()==false 时阻塞在 recv()，Done 事件将滞留。
-                let (stalled, _) = engine.collect_completed_requests();
+                let stalled = engine.collect_completed_requests();
                 dispatch_completed(&mut waiters, stalled);
                 idle_steps = 0;
             }

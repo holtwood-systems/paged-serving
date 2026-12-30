@@ -15,7 +15,11 @@ TTFT/TPOT。
 
 ## 决定
 
-给每个请求维护 `StopScanState`：
+保留按请求增量解码的决定。下述独立扫描 decoder 和回退窗口是原实现，
+交付时机与边界换算由[停止词缓冲](../bug-fix/2026-12-29-streaming-stop-prefix.md)
+接管。
+
+原实现给每个请求维护 `StopScanState`：
 
 - `decoder`：与输出流同类型的增量解码器，只把**新 token** 喂进去；
 - `text`：增量解码出的完整输出文本（拼接结果与一次性 decode 一致）；

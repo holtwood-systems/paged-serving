@@ -4,6 +4,10 @@ Status: implemented
 
 ## Problem
 
+2026-12-30 用模拟子进程复核时，发现 `env -i` 同时清除了调用方限定的
+`CUDA_VISIBLE_DEVICES` 和 `CUDA_DEVICE_ORDER`。原来架构、占用量、卡名和
+显存又都读取 `nvidia-smi` 第一行，可能与实际运行服务的设备不同。
+
 `benchmarks/serving/dev13_ab.sh` 仍沿用 DEV-13 初版契约，在当前 tiny-llm
 默认值下会把名义臂测错：
 
@@ -19,6 +23,9 @@ Status: implemented
 
 ## Decision
 
+- 在创建 staging 和启动任何臂之前按空白字符拆分 `ARMS`，检查不能为空、
+  不能重复且名称在支持列表中。未设置变量才使用默认四臂。空白列表曾经会
+  以零次执行成功退出。相同名称执行两次则会复用相同的目录和日志。
 - `dev13_ab.sh` 的四个臂全部显式固定两个机制开关：
   eager-scalar/graph-scalar 使用 `TLLM_BATCH_DECODE=0`，
   eager-batch/graph-batch 使用 `TLLM_BATCH_DECODE=1`；eager 两臂使用
@@ -26,9 +33,15 @@ Status: implemented
   默认矩阵包含四臂，可用 `ARMS` 环境变量裁剪；默认 CUDA arch 从
   `nvidia-smi compute_cap` 推导，也可用第四个位置参数或 `CUDA_ARCHS`
   覆盖。
-- 服务器用 `env -i` 加受控白名单启动，只保留 `PATH`/`HOME`/可选
-  `LD_LIBRARY_PATH` 与显式实验变量，避免调用 shell 中未声明的
-  `TLLM_*`/`PAGED_SERVING_*` 污染环境臂。
+- 服务器用 `env -i` 加受控白名单启动，保留 `PATH`/`HOME`/可选
+  `LD_LIBRARY_PATH` 与显式实验变量。若调用方设置了 `CUDA_VISIBLE_DEVICES`
+  或 `CUDA_DEVICE_ORDER`，原样传递并写入元数据，保留空字符串语义。
+  继续隔离未声明的 `TLLM_*`/`PAGED_SERVING_*`。设备顺序与可见范围见
+  [CUDA 环境变量](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html)。
+- 单卡取唯一 GPU UUID。多卡在引擎加载后按服务 PID 定位唯一 UUID，再由
+  [nvidia-smi](https://docs.nvidia.com/deploy/nvidia-smi/) 按该设备查询架构、
+  显存占用和硬件信息。不同臂设备不一致、身份不明确时停止测量，不猜测
+  逻辑序号与物理设备的映射。该约定面向单卡服务。
 - `run_sweep.sh` 新增可重复 `--server-env KEY=VALUE`：写入每次 run 的
   `run_metadata.json` 顶层 `environment` 对象；`validate_results.py`
   校验该对象类型，并把它纳入同系列重复兼容性签名。历史包没有该字段时
@@ -40,6 +53,10 @@ Status: implemented
   `audit_provenance.py --check-files` 做结构门禁。dirty worktree 经
   `ALLOW_DIRTY=1` 放行时 provenance `status` 写 `unverified`，不能冒充
   正式证据。
+- 受控驱动在单臂测量结束后记录服务可执行文件、loadgen 和 work 数据集的
+  SHA-256，放入 `provenance.json` 的 `inputs_sha256`。同一提交也可能对应不同
+  构建。跨臂比较要核对实际文件内容。采集前后仍需另行检查输入清单，
+  防止测试期间文件被替换。历史结果不补写哈希。
 
 ## Alternatives considered
 
@@ -71,6 +88,10 @@ Status: implemented
 
 ## Verification
 
+- `test_dev13_driver.py` 使用临时工作树、模拟进程与合成的单卡和多卡输出。
+  只验证命令行、变量传递、设备选择与记录逻辑。空白与重复列表在启动前被拒绝，
+  三个输入哈希与临时文件一致。另见[汇总与配对](../bug-fix/2026-12-30-dev13-summary-repeats.md)。
+  实际驱动仍需在 S1/S3 复核。
 - `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s benchmarks/serving -p 'test_*.py' -v`
 - `python3 benchmarks/serving/validate_results.py --formal benchmarks/serving/results/2026-09-07-RTX3060Laptop-paged-serving-p2-batch-postprocess-streaming`
 - `npm run verify-notes`

@@ -185,13 +185,8 @@ pub(super) fn stream_response(
             match event {
                 RequestEvent::Chunk(chunk, logprobs) => {
                     let chunk_len = chunk.len();
-                    let lp_out = logprobs.as_ref().map(|lp| {
-                        logprobs_output_at(
-                            std::slice::from_ref(lp),
-                            tokenizer.as_ref(),
-                            k,
-                            emitted_offset,
-                        )
+                    let lp_out = (!logprobs.is_empty()).then(|| {
+                        logprobs_output_at(&logprobs, tokenizer.as_ref(), k, emitted_offset)
                     });
                     let meta = SseMeta {
                         id: &id,
@@ -292,13 +287,8 @@ pub(super) fn stream_response_multi(
             match event {
                 RequestEvent::Chunk(chunk, logprobs) => {
                     let chunk_len = chunk.len();
-                    let lp_out = logprobs.as_ref().map(|lp| {
-                        logprobs_output_at(
-                            std::slice::from_ref(lp),
-                            tokenizer.as_ref(),
-                            k,
-                            emitted_offsets[i],
-                        )
+                    let lp_out = (!logprobs.is_empty()).then(|| {
+                        logprobs_output_at(&logprobs, tokenizer.as_ref(), k, emitted_offsets[i])
                     });
                     let meta = SseMeta {
                         id: &id,

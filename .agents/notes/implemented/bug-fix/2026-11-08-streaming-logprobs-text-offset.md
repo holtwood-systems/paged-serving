@@ -23,6 +23,10 @@ logprobs_output(std::slice::from_ref(lp), tokenizer.as_ref(), k)
 
 ## Decision
 
+后续的[停止词和跨 token 解码修复](2026-12-29-streaming-stop-prefix.md)
+沿用每个候选独立累计偏移的方式。现在一个事件可能包含多个 token，
+事件内部的偏移依据实际解码片段长度计算。
+
 1. 原 `logprobs_output` 保留三参签名，内部转调新增的
    `logprobs_output_at(..., base_offset)`，非流式行为不变。
 2. `stream_response` 维护 `emitted_offset`：每个 chunk 以当前偏移构造

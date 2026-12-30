@@ -7,7 +7,7 @@ use crate::test_utils::{
     ConstantTokenExecutor, SequenceExecutor,
 };
 use crate::tokenizer::SimpleTokenizer;
-use crate::types::{ExecutionBatch, ExecutionOutput, SeqId};
+use crate::types::{ExecutionBatch, ExecutionOutput, SeqId, TokenId};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -886,28 +886,28 @@ impl TokenizerTrait for FixedSegmentTokenizer {
         Ok(s)
     }
     fn vocab_size(&self) -> u32 {
-        3
+        4
     }
     fn bos_token_id(&self) -> TokenId {
         0
     }
     fn eos_token_id(&self) -> TokenId {
-        0
+        3
     }
     fn pad_token_id(&self) -> TokenId {
         0
     }
-    fn create_decoder(&self) -> Box<dyn crate::tokenizer::IncrementalDecoder> {
-        struct NoopDecoder;
-        impl crate::tokenizer::IncrementalDecoder for NoopDecoder {
-            fn push(&mut self, _token: TokenId) -> Result<Option<String>, String> {
-                Ok(None)
+    fn create_decoder(&self) -> Box<dyn IncrementalDecoder> {
+        struct SegmentDecoder;
+        impl IncrementalDecoder for SegmentDecoder {
+            fn push(&mut self, token: TokenId) -> Result<Option<String>, String> {
+                FixedSegmentTokenizer.try_decode(&[token]).map(Some)
             }
             fn finish(&mut self) -> Result<Option<String>, String> {
                 Ok(None)
             }
         }
-        Box::new(NoopDecoder)
+        Box::new(SegmentDecoder)
     }
 }
 
@@ -923,23 +923,76 @@ fn test_decoder_push_failure_fails_request_honestly() {
     )
     .unwrap();
 
-    engine
-        .submit_request("decode failure", GenerationParams::default())
-        .unwrap();
-    let completed = engine.run();
-
-    assert_eq!(completed.len(), 1);
-    assert!(!completed[0].success);
-    assert!(
-        completed[0]
+    for limit in [2, 1] {
+        engine
+            .submit_request("decode failure", test_params(limit))
+            .unwrap();
+        let completed = engine.run();
+        assert_eq!(completed.len(), 1);
+        assert!(!completed[0].success, "max_tokens={limit}");
+        assert!(completed[0]
             .error
             .as_deref()
-            .unwrap_or("")
-            .contains("tokenizer decode failed"),
-        "push failure must surface as tokenizer error, got {:?}",
-        completed[0].error
-    );
-    assert_eq!(engine.num_live_decoders(), 0);
+            .unwrap()
+            .contains("tokenizer decode failed"));
+        assert_eq!(engine.num_live_decoders(), 0);
+        assert_eq!(engine.memory_utilization(), 0.0);
+    }
+    assert_eq!(engine.get_metrics().failed_requests, 2);
+}
+
+#[test]
+fn test_tokenizer_empty_prompt_does_not_poison_valid_batch() {
+    let path = write_test_tokenizer_json();
+    let mut engine = InferenceEngine::new(EngineConfig {
+        tokenizer: TokenizerConfig {
+            kind: TokenizerKind::HuggingFace,
+            path: Some(path.clone()),
+        },
+        ..create_test_config()
+    })
+    .unwrap();
+    fs::remove_file(path).unwrap();
+    engine.submit_request("hello", test_params(1)).unwrap();
+    assert!(matches!(
+        engine.submit_request("  ", test_params(1)),
+        Err(EngineError::EmptyInput)
+    ));
+    let completed = engine.run();
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].success);
+}
+
+#[test]
+fn test_stop_inside_wordpiece_keeps_only_complete_chunks() {
+    let path = write_test_tokenizer_json();
+    let tokenizer = crate::tokenizer::HuggingFaceTokenizer::from_file(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let config = create_test_config();
+    let mut engine = InferenceEngine::with_components(
+        config.clone(),
+        Box::new(tokenizer),
+        Scheduler::new(config),
+        Box::new(SequenceExecutor::new(vec![1, 2])),
+    )
+    .unwrap();
+    engine
+        .submit_request(
+            "hello",
+            GenerationParams {
+                stop: vec!["orl".into()],
+                ..test_params(2)
+            },
+        )
+        .unwrap();
+    // "hello" 的末尾 "o" 也是 "orl" 的前缀，需等下一片段再交付。
+    assert!(engine.step_events().unwrap().chunks.is_empty());
+    let last = engine.step_events().unwrap();
+    assert_eq!(last.chunks.len(), 1);
+    assert_eq!(last.chunks[0].1, "hello");
+    assert_eq!(last.completed[0].output_text, "hello");
+    assert_eq!(last.completed[0].output_tokens, vec![1]);
+    assert_eq!(last.completed[0].finish_reason, Some(FinishReason::Stop));
 }
 
 /// HuggingFace 流式解码产生的中间片段与请求完成时的最终文本必须严格等价。
@@ -1223,9 +1276,11 @@ fn test_stop_sequence_hit_on_max_tokens_boundary_truncates() {
             },
         )
         .unwrap();
-    let completed = engine.run();
-    assert_eq!(completed.len(), 1);
-    let result = &completed[0];
+    assert!(engine.step_events().unwrap().chunks.is_empty());
+    let last = engine.step_events().unwrap();
+    assert!(last.chunks.is_empty());
+    assert_eq!(last.completed.len(), 1);
+    let result = &last.completed[0];
     assert!(result.success);
     assert!(result.output_tokens.is_empty(), "stop 文本必须被截断");
     assert_eq!(result.output_text, "");
@@ -1234,13 +1289,126 @@ fn test_stop_sequence_hit_on_max_tokens_boundary_truncates() {
 }
 
 #[test]
-fn test_tokens_before_char_uses_byte_offset_for_unicode() {
-    // tokens: 好(0), A(1), B(2)；"好" 占 3 字节。
-    // `str::find("AB")` 在 "好AB" 中返回字节偏移 3，应只保留第一个 token。
-    let tokens = vec![0u32, 1, 2];
-    let tokenizer = FixedSegmentTokenizer;
-    let keep = tokens_before_char(&tokens, &tokenizer, "好".len());
-    assert_eq!(keep, 1, "only the first token (好) should be kept");
+fn test_stop_prefix_is_flushed_only_on_success() {
+    let config = create_test_config();
+    let mut engine = InferenceEngine::with_components(
+        config.clone(),
+        Box::new(SimpleTokenizer::new()),
+        Scheduler::new(config),
+        Box::new(ConstantTokenExecutor { token: 37 }),
+    )
+    .unwrap();
+    for cancel in [true, false] {
+        let (id, _) = engine
+            .submit_request(
+                "hi",
+                GenerationParams {
+                    stop: vec!["AAB".into()],
+                    ..test_params(2)
+                },
+            )
+            .unwrap();
+        assert!(engine.step_events().unwrap().chunks.is_empty());
+        if cancel {
+            assert!(engine.cancel_request(id));
+        }
+        let last = engine.step_events().unwrap();
+        let text: String = last.chunks.iter().map(|chunk| chunk.1.as_str()).collect();
+        assert_eq!(text, if cancel { "" } else { "AA" });
+        assert_eq!(last.completed[0].success, !cancel);
+        assert!(engine.stream_buffers.is_empty());
+        assert_eq!(engine.num_live_decoders(), 0);
+    }
+}
+
+#[test]
+fn test_stop_prefix_mismatch_flushes_chunks_and_logprobs_in_order() {
+    let mut state = StreamBuffer::default();
+    let mut req = Request::new(
+        1,
+        vec![3],
+        GenerationParams {
+            stop: vec!["好AB".into(), "AC".into()],
+            ..Default::default()
+        },
+    );
+    let mut chunks = Vec::new();
+    for (token, text) in [(0, "好"), (1, "A"), (2, "D")] {
+        req.output_tokens.push(token);
+        let lp = TokenLogprobs {
+            token,
+            logprob: -0.5,
+            top_logprobs: vec![],
+        };
+        assert_eq!(
+            state.push(&req, (1, text.into(), Some(lp)), &mut chunks),
+            None
+        );
+        if token != 2 {
+            assert!(chunks.is_empty());
+        }
+    }
+    assert_eq!(
+        chunks.iter().map(|c| c.1.as_str()).collect::<String>(),
+        "好AD"
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| c.2.as_ref().unwrap().token)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+}
+
+#[test]
+fn test_logprobs_follow_complete_characters_through_stop_and_eos() {
+    for (stop, keep, expected) in [
+        ("", None, 5),
+        ("😀", Some(1), 1),
+        ("a😀", Some(0), 0),
+        ("😀Z", None, 5),
+    ] {
+        let mut state = StreamBuffer::default();
+        let mut req = Request::new(
+            1,
+            vec![3],
+            GenerationParams {
+                stop: if stop.is_empty() {
+                    vec![]
+                } else {
+                    vec![stop.into()]
+                },
+                logprobs: Some(1),
+                ..Default::default()
+            },
+        );
+        let mut chunks = Vec::new();
+        let mut hit = None;
+        // 1 和 2 合起来才解出表情，末尾 EOS 没有可见文本。
+        for (token, text) in [(0, "a"), (1, ""), (2, "😀"), (3, "B"), (4, "")] {
+            req.output_tokens.push(token);
+            if token == 4 {
+                req.state = RequestState::Completed;
+            }
+            let lp = TokenLogprobs {
+                token,
+                logprob: -0.5,
+                top_logprobs: vec![],
+            };
+            let prior = chunks.len();
+            hit = state.push(&req, (1, text.into(), Some(lp)), &mut chunks);
+            if token == 1 {
+                assert_eq!(chunks.len(), prior);
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        assert_eq!(hit, keep);
+        let tokens: Vec<_> = chunks.iter().map(|c| c.2.as_ref().unwrap().token).collect();
+        assert_eq!(tokens, req.output_tokens[..expected], "stop={stop}");
+    }
 }
 
 #[test]
@@ -1268,13 +1436,19 @@ fn test_stop_sequence_unicode_byte_offset_end_to_end() {
             },
         )
         .unwrap();
-    let completed = engine.run();
-    assert_eq!(completed.len(), 1);
-    let result = &completed[0];
+    let first = engine.step_events().unwrap();
+    assert!(first.completed.is_empty());
+    assert_eq!(first.chunks[0].1, "好");
+    assert!(engine.step_events().unwrap().chunks.is_empty());
+    let final_step = engine.step_events().unwrap();
+    assert!(final_step.chunks.is_empty());
+    assert_eq!(final_step.completed.len(), 1);
+    let result = &final_step.completed[0];
     assert!(result.success);
     assert_eq!(result.output_text, "好");
+    assert_eq!(result.output_tokens, vec![0]);
     assert_eq!(result.finish_reason, Some(FinishReason::Stop));
-    assert!(!engine.has_pending_work());
+    assert!(engine.stream_buffers.is_empty());
 }
 
 #[test]

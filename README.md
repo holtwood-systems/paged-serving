@@ -110,7 +110,7 @@ cargo test --locked --features tiny-llm \
 
 - 没有抢占：不支持 vLLM 式 swap / preempt-resume。
 - 没有 chunked prefill 和 prefix caching。
-- tiny-llm 已在受限 decode-only 集合内执行行批量前向：策略 1、`logprobs_k == 0` 且通过校验的 decode-only 行数为 {2,4,8} 时，层主体投影按 batch 合并；当前 FFI 固定行 stride 视图下 K/V scatter 与默认 direct+split-KV attention 也按行合并。prefill、logprobs、策略 2 调用、其他行数仍回退逐序列；非默认 attention 模式只使 attention 逐行执行。因此，控制面 continuous batching 仍不等于完整 ragged batch layer compute。
+- tiny-llm 已在受限 decode-only 集合内执行行批量前向：策略 1、`logprobs_k == 0` 且通过校验的 decode-only 行数为 {2,4,8} 时，层主体投影按 batch 合并；当前 FFI 固定行 stride 视图下 K/V scatter 与默认 direct+split-KV attention 也按行合并。prefill、logprobs、策略 2 调用、其他行数仍回退逐序列；非默认 attention 模式只使 attention 逐行执行。因此，控制面 continuous batching 仍不等于完整 ragged batch layer compute。SSE 并发请求数与实际进入批量前向的行数可能不同。
 - CPU reference 后端只用于验证调度和协议，不能产生真实吞吐结论。
 - HTTP 取消发生在同步 backend step 返回后，不等价于 kernel 抢占。
 

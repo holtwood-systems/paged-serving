@@ -13,6 +13,7 @@
 # 可选环境变量：
 #   ARMS          默认 "graph-scalar graph-batch eager-scalar eager-batch"
 #   PORT          默认 3111
+#   CUDA_VISIBLE_DEVICES / CUDA_DEVICE_ORDER 如已设置则原样传给服务
 #   CUDA_ARCHS    CUDA arch 元数据；缺省从 nvidia-smi compute_cap 推导
 #   TINY_LLM_REPO tiny-llm git 仓库（默认 ../../../tiny-llm，相对本脚本目录）
 #   ALLOW_DIRTY=1 放行 dirty worktree；provenance status 将写 unverified
@@ -42,25 +43,22 @@ fi
 
 cd "$(dirname "$0")"
 
-detect_cuda_archs() {
-    local cap
-    cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
-    cap=${cap//./}
-    if [[ "$cap" =~ ^[0-9]+$ ]]; then
-        printf '%s\n' "$cap"
+# 多卡时按服务 PID 查询，不能用 CUDA 逻辑序号猜测 nvidia-smi 的物理序号。
+server_gpu_uuid() {
+    local uuid
+    uuid="$(nvidia-smi --query-gpu=uuid --format=csv,noheader)" || return 1
+    if [[ "$uuid" == *$'\n'* ]]; then
+        uuid="$(nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader,nounits |
+            awk -F', *' -v pid="$1" '$1 == pid {print $2}' | sort -u)" || return 1
     fi
+    [[ "$uuid" =~ ^GPU-[[:xdigit:]-]+$ ]] || return 1
+    printf '%s\n' "$uuid"
 }
 
-if [[ -n "${4:-}" ]]; then
-    CUDA_ARCHS_VALUE="$4"
-elif [[ -n "${CUDA_ARCHS:-}" ]]; then
-    CUDA_ARCHS_VALUE="$CUDA_ARCHS"
-else
-    CUDA_ARCHS_VALUE="$(detect_cuda_archs)"
-fi
-[[ -n "$CUDA_ARCHS_VALUE" ]] || { echo "无法推导 CUDA arch；请显式传第 4 参数或 CUDA_ARCHS" >&2; exit 2; }
+CUDA_ARCHS_VALUE="${4:-${CUDA_ARCHS:-}}"
+RUN_GPU=""
 
-ARMS="${ARMS:-graph-scalar graph-batch eager-scalar eager-batch}"
+ARMS="${ARMS-graph-scalar graph-batch eager-scalar eager-batch}"
 PORT="${PORT:-3111}"
 TINY_LLM_REPO="$(realpath -m "${TINY_LLM_REPO:-../../../tiny-llm}")"
 BACKEND_QUANT="${BACKEND_QUANT:-W8A16}"
@@ -85,11 +83,19 @@ arm_env() {
     esac
 }
 
-for arm in $ARMS; do
+read -r -a arms <<< "${ARMS//$'\n'/ }"
+(( ${#arms[@]} > 0 )) || { echo "ARMS 至少需要一个实验臂" >&2; exit 2; }
+declare -A seen_arms=()
+for arm in "${arms[@]}"; do
     if ! arm_env "$arm" >/dev/null; then
         echo "未知臂: $arm（可选 eager-scalar/eager-batch/graph-scalar/graph-batch）" >&2
         exit 2
     fi
+    if [[ -v seen_arms[$arm] ]]; then
+        echo "重复实验臂: $arm" >&2
+        exit 2
+    fi
+    seen_arms[$arm]=1
 done
 
 wait_ready() { # $1=log $2=pid
@@ -118,7 +124,6 @@ cleanup_server() {
 trap cleanup_server EXIT
 echo "测量 staging（成功完成后复制到最终结果根）: $STAGING"
 echo "arms: $ARMS"
-echo "cuda_archs: $CUDA_ARCHS_VALUE"
 
 run_arm() { # $1=arm-name
     local arm="$1"
@@ -127,6 +132,8 @@ run_arm() { # $1=arm-name
     local -a pairs=()
     read -r -a pairs <<< "$env_spec"
     local -a server_env=(PAGED_SERVING_TINY_LLM_MAX_SEQS=8 "${pairs[@]}")
+    if [[ -v CUDA_VISIBLE_DEVICES ]]; then server_env+=("CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"); fi
+    if [[ -v CUDA_DEVICE_ORDER ]]; then server_env+=("CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER"); fi
     local dir="$STAGING/$arm" log="$STAGING/$arm/server.log"
     mkdir -p "$dir"
 
@@ -143,7 +150,6 @@ run_arm() { # $1=arm-name
     {
         echo "# dev13_ab arm=$arm"
         echo "# started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "# cuda_archs=$CUDA_ARCHS_VALUE"
         printf '# launch:'
         printf ' %q' "${launch_env[@]}" "$SERVER" --serve \
             --backend tiny-llm --model-path "$MODEL" --port "$PORT" \
@@ -158,7 +164,20 @@ run_arm() { # $1=arm-name
     wait_ready "$log" "$pid"
     end_epoch=$(date +%s)
     ready_after=$((end_epoch - start_epoch))
-    observed_mem=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
+    local gpu cap
+    gpu="$(server_gpu_uuid "$pid")" || { echo "无法确认服务 PID $pid 使用的唯一 GPU" >&2; return 1; }
+    if [[ -n "$RUN_GPU" && "$gpu" != "$RUN_GPU" ]]; then
+        echo "A/B 设备不一致: $RUN_GPU / $gpu" >&2
+        return 1
+    fi
+    RUN_GPU="$gpu"
+    if [[ -z "$CUDA_ARCHS_VALUE" ]]; then
+        cap="$(nvidia-smi --id="$gpu" --query-gpu=compute_cap --format=csv,noheader)"
+        CUDA_ARCHS_VALUE=${cap//./}
+        [[ "$CUDA_ARCHS_VALUE" =~ ^[0-9]+$ ]] || { echo "无法推导 CUDA arch；请显式传第 4 参数或 CUDA_ARCHS" >&2; return 1; }
+    fi
+    echo "# gpu_uuid=$gpu cuda_archs=$CUDA_ARCHS_VALUE" >> "$log"
+    observed_mem=$(nvidia-smi --id="$gpu" --query-gpu=memory.used --format=csv,noheader,nounits)
     [[ "$observed_mem" =~ ^[0-9]+$ ]] || { echo "无法观测 GPU 显存" >&2; return 1; }
 
     local -a sweep_args=(
@@ -166,7 +185,7 @@ run_arm() { # $1=arm-name
         --model paged-serving --model-path "$MODEL"
         --tokenizer "$TOKENIZER" --backend-quant "$BACKEND_QUANT" --cuda-archs "$CUDA_ARCHS_VALUE"
         --modes closed --concurrencies "1 2 4 8" --datasets work
-        --results-dir "$dir" --tiny-llm-dir "$TINY_LLM_REPO"
+        --results-dir "$dir" --tiny-llm-dir "$TINY_LLM_REPO" --gpu-uuid "$gpu"
     )
     if [[ "${ALLOW_DIRTY:-0}" == "1" ]]; then
         sweep_args+=(--allow-dirty)
@@ -186,6 +205,7 @@ run_arm() { # $1=arm-name
         --arm-dir "$dir" --metadata "$dir/metadata.json" --arm "$arm"
         --model "$MODEL" --tokenizer "$TOKENIZER"
         --server "$SERVER" --port "$PORT" --cuda-archs "$CUDA_ARCHS_VALUE"
+        --sweep-inputs ../../target/release/loadgen datasets/synth/work.jsonl
         --backend-quant "$BACKEND_QUANT"
         --ready-after-s "$ready_after" --observed-gpu-mem-mib "$observed_mem"
     )
@@ -207,7 +227,7 @@ run_arm() { # $1=arm-name
     echo "✓ $arm 完成"
 }
 
-for arm in $ARMS; do
+for arm in "${arms[@]}"; do
     run_arm "$arm"
 done
 

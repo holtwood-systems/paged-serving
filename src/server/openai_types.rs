@@ -360,15 +360,14 @@ pub(super) struct ChatCompletionChoice {
 #[derive(Serialize)]
 pub(super) struct LogprobsOutput {
     /// 每个生成 token 的文本表示
-    tokens: Vec<String>,
+    pub(super) tokens: Vec<String>,
     /// 每个生成 token 的对数概率
-    token_logprobs: Vec<f32>,
+    pub(super) token_logprobs: Vec<f32>,
     /// 每位置前 k 个候选（token 文本 → logprob）
-    top_logprobs: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub(super) top_logprobs: Vec<serde_json::Map<String, serde_json::Value>>,
     /// 每 token 在输出文本中的起始字节偏移
-    /// （字节口径与引擎侧 [`crate::engine::tokens_before_char`] 的 stop 截断一致，
-    /// 多字节 UTF-8（中文/emoji）下按字节累计才与 OpenAI 规范对齐）
-    text_offset: Vec<usize>,
+    /// 与引擎的 stop 截断一样按 UTF-8 字节累计。
+    pub(super) text_offset: Vec<usize>,
 }
 
 /// 从引擎返回的 logprob 信息构造 OpenAI logprobs 响应块。
@@ -380,27 +379,44 @@ pub(super) fn logprobs_output(
     tokenizer: &dyn TokenizerTrait,
     k: usize,
 ) -> LogprobsOutput {
-    logprobs_output_at(logprobs, tokenizer, k, 0)
+    // 单独 decode 一个 token 会丢掉词间空格，也可能把半个字符变成替换符。
+    let mut decoder = tokenizer.create_decoder();
+    let mut offset = 0;
+    let positions = logprobs.iter().map(|lp| {
+        let start = offset;
+        if let Ok(Some(text)) = decoder.push(lp.token) {
+            offset += text.len();
+        }
+        (start, lp)
+    });
+    format_logprobs(positions, tokenizer, k)
 }
 
-/// [`logprobs_output`] 的带起始偏移版本：流式 chunk 用 `base_offset` 续算
-/// `text_offset`，非流式传 0。
+/// 流式输出直接使用合并片段时记录的位置，按候选独立累计。
 pub(super) fn logprobs_output_at(
-    logprobs: &[TokenLogprobs],
+    logprobs: &[(usize, TokenLogprobs)],
     tokenizer: &dyn TokenizerTrait,
     k: usize,
     base_offset: usize,
+) -> LogprobsOutput {
+    let positions = logprobs
+        .iter()
+        .map(|(offset, lp)| (base_offset + offset, lp));
+    format_logprobs(positions, tokenizer, k)
+}
+
+fn format_logprobs<'a>(
+    logprobs: impl ExactSizeIterator<Item = (usize, &'a TokenLogprobs)>,
+    tokenizer: &dyn TokenizerTrait,
+    k: usize,
 ) -> LogprobsOutput {
     let mut tokens = Vec::with_capacity(logprobs.len());
     let mut token_logprobs = Vec::with_capacity(logprobs.len());
     let mut top_logprobs = Vec::with_capacity(logprobs.len());
     let mut text_offset = Vec::with_capacity(logprobs.len());
-    let mut offset = base_offset;
 
-    for lp in logprobs {
+    for (offset, lp) in logprobs {
         let token_text = tokenizer.try_decode(&[lp.token]).unwrap_or_default();
-        // 字节长度（str::len），与引擎 stop 截断的字节偏移口径一致。
-        let token_len = token_text.len();
         let token_label = if token_text.is_empty() {
             format!("<token_id={}>", lp.token)
         } else {
@@ -409,7 +425,6 @@ pub(super) fn logprobs_output_at(
         tokens.push(token_label);
         token_logprobs.push(lp.logprob);
         text_offset.push(offset);
-        offset += token_len;
 
         let top = lp
             .top_logprobs

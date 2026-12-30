@@ -47,13 +47,14 @@
 //!
 //! # 数据布局约定
 //!
-//! - `seq_ids` 显式给出每个序列的 id（由 `tinyllm_allocate_sequence` 分配），
-//!   支持任意 id 的序列混批；
+//! - `seq_ids` 显式给出每个序列在 `tinyllm_allocate_sequence` 登记的编号。
+//!   Rust 适配器为仍存活的 u64 序列号分配独立的 C int 编号，成功释放后才复用；
 //! - `input_tokens` 是扁平化数组（`seq_lens` 描述每序列切分，与 `seq_ids`
-//!   对齐）；
+//!   对齐）。长度合法但 id 未分配的行也占据输入切片。非正长度或非法
+//!   decode 长度的行不占 ABI token，适配器在调用前移除这些行及其输入；
 //! - `positions` 是**已声明但未生效**的参数：两种策略下后端均忽略之，
 //!   序列位置由后端 SeqState 内部跟踪（调用方仍需传非空指针）；
-//! - `block_tables` 是扁平化物理块索引；`num_blocks` 给出每序列块数，
+//! - `block_tables` 是扁平化物理块索引；`num_blocks` 给出每序列块数，含失败行，
 //!   对齐 paged-serving 的 [`crate::types::ExecutionBatch::block_tables`]
 //!   （策略 2 下忽略）；
 //! - `seq_status` 是必填的 `int[num_sequences]` 出参（ABI v3 新增）；

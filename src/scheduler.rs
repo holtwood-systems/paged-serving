@@ -263,7 +263,7 @@ impl Scheduler {
 
                 // 内存水位线 + decode 增长预留：预算不足的候选延后，而不是把池子打满
                 // 或让下一步 decode 增长时 OOM。（此处仅剩"其他序列占用中"的临时等待。）
-                if !self.has_prefill_budget(blocks_needed, prefill_tokens) {
+                if !self.has_prefill_budget(blocks_needed, &request) {
                     self.pending_queue
                         .push_back(PendingRequest { seq_id, request });
                     continue;
@@ -488,6 +488,16 @@ impl Scheduler {
     /// 按 request_id 将请求标记为失败（释放 KV 资源），失败原因随请求排出。
     /// 返回是否找到了对应请求。
     pub fn fail_by_request_id(&mut self, request_id: RequestId, reason: &str) -> bool {
+        // 最后一个 token 的增量解码发生在 update_sequences 之后。若已完成，
+        // 只修正尚未派发的成功终态，避免重复释放 KV 或覆盖取消原因。
+        if let Some((_, req)) = self
+            .completed_requests
+            .iter_mut()
+            .find(|(_, req)| req.id == request_id && matches!(req.state, RequestState::Completed))
+        {
+            req.state = RequestState::Failed(reason.to_string());
+            return true;
+        }
         self.terminate_by_request_id(request_id, RequestState::Failed(reason.to_string()))
     }
 
@@ -569,36 +579,33 @@ impl Scheduler {
         self.under_memory_pressure = stats.utilization() >= self.config.memory_threshold;
     }
 
-    /// 一个 prefill 在首 token 生成后的下一步，是否需要多分配 1 个 block。
-    fn prefill_needs_decode_reserve(&self, prompt_tokens: u32) -> bool {
-        let prompt_blocks = self.config.blocks_for_tokens(prompt_tokens);
-        self.config
-            .blocks_for_tokens(prompt_tokens.saturating_add(2))
-            > prompt_blocks
+    /// 本步采样出的 token 只有在下步继续 decode 时才写入 KV。
+    fn needs_decode_reserve(&self, request: &Request, blocks: u32) -> bool {
+        let next_len = request.total_tokens() + 1;
+        request.output_tokens.len() + 1 < request.params.max_tokens as usize
+            && next_len < self.config.max_model_len as usize
+            && self.config.blocks_for_tokens(next_len as u32) > blocks
     }
 
-    /// 当前已调度/在跑的序列在"本步执行完成后、下下步 grow 时"需要的新增块数。
+    /// 在途序列在下一个 decode 步需要的新增块数。
     fn next_step_growth_reserve(&self) -> u32 {
         self.prefill_sequences
             .values()
             .chain(self.decode_sequences.values())
-            .filter(|seq| {
-                let after_this_step = seq.context_len().saturating_add(1);
-                self.config
-                    .blocks_for_tokens(after_this_step.saturating_add(1))
-                    > seq.logical_blocks.len() as u32
-            })
+            .filter(|seq| self.needs_decode_reserve(&seq.request, seq.logical_blocks.len() as u32))
             .count() as u32
     }
 
     /// 启动一个 prefill 是否安全（高水位线 + 即时 decode 增长预留）。
-    fn has_prefill_budget(&self, blocks_needed: u32, prompt_tokens: u32) -> bool {
+    fn has_prefill_budget(&self, blocks_needed: u32, request: &Request) -> bool {
         let stats = self.kv_cache.get_memory_stats();
         let used_after = stats.used_blocks.saturating_add(blocks_needed);
         let free_after = stats.free_blocks.saturating_sub(blocks_needed);
-        let reserve = self
-            .next_step_growth_reserve()
-            .saturating_add(u32::from(self.prefill_needs_decode_reserve(prompt_tokens)));
+        // 单个 prompt 占满整池时，等待不会增加容量。允许首步命中 EOS/stop，
+        // 若真的需要下一块，grow_decode_sequence 会返回该序列的分配错误。
+        let candidate_growth =
+            blocks_needed < stats.total_blocks && self.needs_decode_reserve(request, blocks_needed);
+        let reserve = self.next_step_growth_reserve() + u32::from(candidate_growth);
         let watermark_ok = (used_after as f32)
             <= (stats.total_blocks as f32 * self.config.memory_threshold).floor();
         watermark_ok && free_after >= reserve
@@ -639,11 +646,9 @@ impl Scheduler {
             return Err(format!("Decode sequence not found: {seq_id}"));
         };
 
-        let current_tokens = seq.context_len();
         let current_blocks = seq.logical_blocks.len() as u32;
-        let blocks_needed = self
-            .config
-            .blocks_for_tokens(current_tokens.saturating_add(1));
+        // decode_position() == context_len() - 1，本步只写入这一位置。
+        let blocks_needed = self.config.blocks_for_tokens(seq.context_len());
 
         if blocks_needed > current_blocks {
             match self.kv_cache.allocate_block(seq_id) {

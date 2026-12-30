@@ -22,6 +22,11 @@ Status: implemented
 
 ## Decision
 
+分页与连续 KV 的最后一个有效位置、非法行的输入布局见
+[KV 容量边界](../bug-fix/2026-12-29-kv-decode-boundaries.md)。
+调度器的 u64 序列号与 C 接口编号之间的映射见
+[存活序列编号](../bug-fix/2026-12-29-ffi-sequence-ids.md)。
+
 - `ExecutorCapabilities` 扩展为
   `{sampling, retry_safe, max_batch_seqs, logprobs}`。引擎构造时经
   `Scheduler::reconcile_backend_batch_cap` 把调度批量上限收敛到后端

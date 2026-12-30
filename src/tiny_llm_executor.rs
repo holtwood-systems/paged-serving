@@ -7,9 +7,7 @@
 //! - `block_tables` / `num_blocks` 真实上传给 tiny-llm，tiny-llm 侧按块表
 //!   scatter/gather 写入分页 KV 池（max_num_blocks 由 [`EngineConfig`] 配置，
 //!   默认 1024，即默认启用策略 1）；
-//! - 每序列首次出现时分配 KV（context_len + decode 预留 token，预留默认 512，
-//!   `PAGED_SERVING_TINY_LLM_DECODE_RESERVE` 可调），decode 超出预留会失败
-//!   （调用方应限制 `max_tokens`）；
+//! - 首次出现时登记序列，容量由共享块池及模型长度限制；
 //! - 仅支持 greedy 采样（[`ExecutorCapabilities::GREEDY_ONLY`]）；
 //! - tokenizer 必须与 tiny-llm 加载的模型词表一致。
 //!
@@ -21,8 +19,9 @@
 //! - `PAGED_SERVING_TINY_LLM_MAX_SEQS`：最大并发序列数（默认 4）。单序列 KV
 //!   按 max_seq_len 预分配，该值决定 KV 池显存占用；显存充裕时可上调以做
 //!   更高并发的压测（如 6GB 卡跑 0.5B 模型时并发 8 可容纳）。
-//! - `PAGED_SERVING_TINY_LLM_DECODE_RESERVE`：每序列 decode 预留 token 数
-//!   （默认 512）。长生成场景应不低于 `max_tokens`。
+//! - `PAGED_SERVING_TINY_LLM_DECODE_RESERVE` 仅影响连续 KV。每序列在
+//!   prompt 长度上增加此预留量（默认 512），容量下限为 64。首个输出 token
+//!   由 prefill 产生，后续每次 decode 写入一个位置。
 //!   非法值（非整数）记录警告并回退默认值。
 //!
 //! 仅在 `tiny-llm` cargo feature 下编译，且需 `TINY_LLM_DIR` 指向
@@ -34,7 +33,7 @@ use crate::gpu_executor::{ExecutorCapabilities, GPUExecutorTrait};
 use crate::tiny_llm_ffi::symbols;
 use crate::tiny_llm_ffi::{TinyLlmConfig, TinyLlmHandle};
 use crate::types::{ExecutionBatch, ExecutionOutput, SeqId, TokenId};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::CString;
 use std::os::raw::c_int;
 
@@ -86,11 +85,61 @@ fn env_i32_or(name: &str, default: i32) -> i32 {
     }
 }
 
+struct Allocation {
+    id: c_int,
+    capacity: i32,
+}
+
+// 调度器的 u64 序列号会持续增长。C 接口只需区分同时存活的序列。
+#[derive(Default)]
+struct SequenceSlots {
+    active: HashMap<SeqId, Allocation>,
+    recycled: Vec<c_int>,
+}
+
+impl SequenceSlots {
+    fn get_or_allocate(
+        &mut self,
+        sid: SeqId,
+        capacity: i32,
+        allocate: impl FnOnce(c_int) -> c_int,
+    ) -> Result<c_int, EngineError> {
+        let count = self.active.len();
+        match self.active.entry(sid) {
+            Entry::Occupied(entry) => Ok(entry.get().id),
+            Entry::Vacant(entry) => {
+                // 没有空闲编号时，活跃编号恰好占满 0..count。
+                let id = self.recycled.last().copied().unwrap_or(count as c_int);
+                if allocate(id) != 0 {
+                    return Err(EngineError::BackendError(format!(
+                        "tinyllm_allocate_sequence({id}) failed for sequence {sid}"
+                    )));
+                }
+                self.recycled.pop();
+                entry.insert(Allocation { id, capacity });
+                Ok(id)
+            }
+        }
+    }
+
+    fn release(&mut self, sid: SeqId, free: impl FnOnce(c_int) -> c_int) {
+        if let Entry::Occupied(entry) = self.active.entry(sid) {
+            let id = entry.get().id;
+            let rc = free(id);
+            if rc != 0 {
+                log::warn!("tinyllm_free_sequence({id}) failed for sequence {sid} rc={rc}");
+                return;
+            }
+            entry.remove();
+            self.recycled.push(id);
+        }
+    }
+}
+
 /// tiny-llm 真实执行后端。
 pub struct TinyLlmExecutor {
     handle: *mut TinyLlmHandle,
-    /// seq_id -> 已分配的 KV token 容量（用于 decode 越界前置检查）。
-    allocated: HashMap<c_int, i32>,
+    slots: SequenceSlots,
     /// 是否走策略 1（分页 KV）。false = 策略 2 fallback（块表传 null）。
     paged: bool,
     /// 后端 batch 上限（config.max_batch_size clamp 到显存可承受范围），
@@ -117,7 +166,7 @@ impl TinyLlmExecutor {
         // 后端 batch 上限应来自调度器侧的单次调度上限（config.max_batch_size），
         // 而非全局并发上限 max_num_seqs；再 clamp 到显存可承受范围。
         // 同时保存到结构体，供 execute 前置检查使用。
-        let max_batch_size = (config.max_batch_size as c_int).min(max_concurrent_seqs);
+        let max_batch_size = config.max_batch_size.min(max_concurrent_seqs as u32) as c_int;
         let ccfg = TinyLlmConfig {
             hidden_dim: 0,
             num_layers: 0,
@@ -156,7 +205,7 @@ impl TinyLlmExecutor {
         }
         Ok(Self {
             handle,
-            allocated: HashMap::new(),
+            slots: SequenceSlots::default(),
             paged,
             max_batch_size,
             decode_reserve,
@@ -165,23 +214,8 @@ impl TinyLlmExecutor {
 
     /// 单序列首次分配的 KV token 容量：context_len + decode_reserve（下限 64）。
     /// 独立成纯函数以便单元测试锁定该契约（B15）。
-    fn alloc_tokens_for(context_len: usize, decode_reserve: i32) -> i32 {
-        (context_len as i32 + decode_reserve).max(64)
-    }
-
-    fn ensure_allocated(&mut self, seq_id: c_int, context_len: usize) -> Result<(), EngineError> {
-        if self.allocated.contains_key(&seq_id) {
-            return Ok(());
-        }
-        let alloc_tokens = Self::alloc_tokens_for(context_len, self.decode_reserve);
-        let rc = unsafe { symbols::tinyllm_allocate_sequence(self.handle, seq_id, alloc_tokens) };
-        if rc != 0 {
-            return Err(EngineError::BackendError(format!(
-                "tinyllm_allocate_sequence({seq_id}) failed"
-            )));
-        }
-        self.allocated.insert(seq_id, alloc_tokens);
-        Ok(())
+    fn alloc_tokens_for(context_len: u32, decode_reserve: i32) -> i32 {
+        decode_reserve.saturating_add_unsigned(context_len).max(64)
     }
 }
 
@@ -194,90 +228,92 @@ impl Drop for TinyLlmExecutor {
     }
 }
 
+// Rust 的扁平数组包含每行声明的 token。先校验布局，再过滤不能送进
+// ABI 的行，避免部分分配后才发现整批错位。
+fn viable_rows(
+    batch: &ExecutionBatch,
+    paged: bool,
+    batch_cap: usize,
+    allocated: &HashMap<SeqId, Allocation>,
+) -> Result<Vec<bool>, EngineError> {
+    let n = batch.num_sequences();
+    let total_len: usize = batch.seq_lens.iter().map(|&l| l as usize).sum();
+    if total_len != batch.input_tokens.len()
+        || total_len != batch.positions.len()
+        || batch.seq_lens.len() != n
+        || batch.is_prefill.len() != n
+        || batch.context_lens.len() != n
+        || (paged && batch.block_tables.len() != n)
+    {
+        return Err(EngineError::BackendError(
+            "malformed ExecutionBatch: arrays misaligned with seq_lens".into(),
+        ));
+    }
+
+    if n > batch_cap {
+        log::warn!(
+            "batch size {n} exceeds backend cap {batch_cap}; excess sequences fail this step"
+        );
+    }
+    let mut viable = vec![false; n];
+    for (i, &sid) in batch.seq_ids.iter().take(batch_cap).enumerate() {
+        let len = batch.seq_lens[i];
+        if len == 0 || (!batch.is_prefill[i] && len != 1) {
+            log::warn!("sequence {sid} has invalid input length {len}");
+            continue;
+        }
+        if paged {
+            if batch.block_tables[i].is_empty() {
+                log::warn!("sequence {sid} has empty block table, excluded from step");
+                continue;
+            }
+        } else if let Some(&Allocation { capacity, .. }) = allocated.get(&sid) {
+            // context_len 已包含本步写入的 token，最后一个位置仍可用。
+            let ctx = batch.context_lens[i];
+            if ctx > capacity as u32 {
+                log::warn!("sequence {sid} exceeds contiguous KV capacity ({ctx} > {capacity})");
+                continue;
+            }
+        }
+        viable[i] = true;
+    }
+    Ok(viable)
+}
+
 impl GPUExecutorTrait for TinyLlmExecutor {
     fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
         if batch.is_empty() {
             return Ok(ExecutionOutput::default());
         }
-        let n = batch.num_sequences();
-
-        // batch 超上限不再整批失败：超出 max_batch_size 的序列被排除出本步，
-        // 由引擎按缺失判定逐序列失败（ABI v3 隔离语义）。
-        let batch_cap = self.max_batch_size as usize;
-
-        // 首次出现的序列分配 KV（用 context_len 预估）。
-        // ABI v3 逐序列语义：分配失败/容量越界的序列不进 FFI 调用——引擎按
-        // "调度集合 − 输出集合"判定逐序列失败，不再株连整个 batch。
-        let mut viable: Vec<bool> = vec![true; n];
-        if n > batch_cap {
-            log::warn!(
-                "batch size {n} exceeds backend cap {batch_cap}; \
-                 sequences beyond the cap fail this step"
-            );
-            for v in viable.iter_mut().skip(batch_cap) {
-                *v = false;
-            }
-        }
+        let mut viable = viable_rows(
+            batch,
+            self.paged,
+            self.max_batch_size as usize,
+            &self.slots.active,
+        )?;
+        let mut seq_ids =
+            Vec::with_capacity(batch.num_sequences().min(self.max_batch_size as usize));
         for (i, &sid) in batch.seq_ids.iter().enumerate() {
             if !viable[i] {
                 continue;
             }
-            let sid_i = sid as c_int;
-            let ctx = batch.context_lens.get(i).copied().unwrap_or(0) as usize;
-            if let Err(e) = self.ensure_allocated(sid_i, ctx) {
-                log::warn!("sequence {sid} allocation failed, excluded from step: {e}");
-                viable[i] = false;
-                continue;
-            }
-            // decode_reserve 上限只在策略 2（连续 KV）下真实存在——后端
-            // allocate_sequence 的 num_tokens 仅在该策略下参与容量预留。
-            // 策略 1（分页 KV）的容量权威是共享 block pool + max_seq_len，
-            // 此处不做幻影前置限制。
-            if !self.paged {
-                if let Some(&capacity) = self.allocated.get(&sid_i) {
-                    if ctx as i32 + 1 > capacity {
-                        log::warn!(
-                            "sequence {sid} decode would exceed contiguous KV capacity \
-                             ({ctx}+1 > {capacity})"
-                        );
-                        viable[i] = false;
-                        continue;
-                    }
+            let capacity = Self::alloc_tokens_for(batch.context_lens[i], self.decode_reserve);
+            match self.slots.get_or_allocate(sid, capacity, |id| unsafe {
+                symbols::tinyllm_allocate_sequence(self.handle, id, capacity)
+            }) {
+                Ok(id) => seq_ids.push(id),
+                Err(e) => {
+                    log::warn!("sequence {sid} allocation failed, excluded from step: {e}");
+                    viable[i] = false;
                 }
             }
-            // 策略 1 要求非空块表；空块表序列排除出本步（由引擎判失败）。
-            if self.paged
-                && batch
-                    .block_tables
-                    .get(i)
-                    .map(|b| b.is_empty())
-                    .unwrap_or(true)
-            {
-                log::warn!("sequence {sid} has empty block table, excluded from step");
-                viable[i] = false;
-            }
-        }
-
-        // 调用方契约校验：扁平化 token 数组必须与 seq_lens 对齐，否则
-        // 属于 batch 构造违约（调用级错误，整批失败——切片无法安全错位重建）。
-        let total_len: usize = batch.seq_lens.iter().map(|&l| l as usize).sum();
-        if total_len > batch.input_tokens.len()
-            || total_len > batch.positions.len()
-            || batch.seq_lens.len() < n
-            || batch.is_prefill.len() < n
-            || (self.paged && batch.block_tables.len() < n)
-        {
-            return Err(EngineError::BackendError(
-                "malformed ExecutionBatch: arrays misaligned with seq_lens".into(),
-            ));
         }
 
         // 只为可执行序列构建扁平化输入数组（token 切片按 seq_lens 对齐）。
-        let m = viable.iter().filter(|&&v| v).count();
+        let m = seq_ids.len();
         if m == 0 {
             return Ok(ExecutionOutput::default());
         }
-        let mut seq_ids: Vec<c_int> = Vec::with_capacity(m);
         let mut input_tokens: Vec<c_int> = Vec::new();
         let mut positions: Vec<c_int> = Vec::new();
         let mut seq_lens: Vec<c_int> = Vec::with_capacity(m);
@@ -286,9 +322,8 @@ impl GPUExecutorTrait for TinyLlmExecutor {
         let mut num_blocks: Vec<c_int> = Vec::with_capacity(m);
         let mut offset = 0usize;
         for (i, &v) in viable.iter().enumerate() {
-            let len = batch.seq_lens.get(i).copied().unwrap_or(0) as usize;
+            let len = batch.seq_lens[i] as usize;
             if v {
-                seq_ids.push(batch.seq_ids[i] as c_int);
                 input_tokens.extend(
                     batch.input_tokens[offset..offset + len]
                         .iter()
@@ -351,13 +386,18 @@ impl GPUExecutorTrait for TinyLlmExecutor {
         // 引擎按缺失判定失败（输出中不含失败 seq_id）。
         let mut out_seqs: Vec<SeqId> = Vec::with_capacity(m);
         let mut out_tokens: Vec<TokenId> = Vec::with_capacity(m);
-        for i in 0..m {
+        let submitted = batch
+            .seq_ids
+            .iter()
+            .zip(viable)
+            .filter_map(|(&sid, ok)| ok.then_some(sid));
+        for (i, sid) in submitted.enumerate() {
             if seq_status[i] == 0 {
-                out_seqs.push(seq_ids[i] as SeqId);
+                out_seqs.push(sid);
                 out_tokens.push(next_tokens[i] as TokenId);
             } else {
                 log::warn!(
-                    "tinyllm_step: sequence {} failed (seq_status={})",
+                    "tinyllm_step: sequence {sid} failed (backend id={}, seq_status={})",
                     seq_ids[i],
                     seq_status[i]
                 );
@@ -380,13 +420,9 @@ impl GPUExecutorTrait for TinyLlmExecutor {
 
     fn sequences_finished(&mut self, seq_ids: &[SeqId]) {
         for &sid in seq_ids {
-            let sid_i = sid as c_int;
-            if self.allocated.remove(&sid_i).is_some() {
-                let rc = unsafe { symbols::tinyllm_free_sequence(self.handle, sid_i) };
-                if rc != 0 {
-                    log::warn!("tinyllm_free_sequence({sid}) failed rc={rc}");
-                }
-            }
+            self.slots.release(sid, |id| unsafe {
+                symbols::tinyllm_free_sequence(self.handle, id)
+            });
         }
     }
 }
@@ -398,9 +434,11 @@ mod tests {
     #[test]
     fn clamp_config_caps_admission_and_batch_to_backend() {
         // 回归：过载时准入必须先于 batch 组层生效（429 而非 500）。
-        let mut config = EngineConfig::default();
-        config.max_num_seqs = 256;
-        config.max_batch_size = 32;
+        let mut config = EngineConfig {
+            max_num_seqs: 256,
+            max_batch_size: 32,
+            ..EngineConfig::default()
+        };
         clamp_config(&mut config, 8);
         assert_eq!(config.max_num_seqs, 8);
         assert_eq!(config.max_batch_size, 8);
@@ -408,9 +446,11 @@ mod tests {
 
     #[test]
     fn clamp_config_keeps_config_below_backend() {
-        let mut config = EngineConfig::default();
-        config.max_num_seqs = 4;
-        config.max_batch_size = 2;
+        let mut config = EngineConfig {
+            max_num_seqs: 4,
+            max_batch_size: 2,
+            ..EngineConfig::default()
+        };
         clamp_config(&mut config, 8);
         assert_eq!(config.max_num_seqs, 4);
         assert_eq!(config.max_batch_size, 2);
@@ -439,23 +479,96 @@ mod tests {
         // 下限 64 生效的边界
         assert_eq!(TinyLlmExecutor::alloc_tokens_for(10, 0), 64);
         assert_eq!(TinyLlmExecutor::alloc_tokens_for(0, 0), 64);
+        assert_eq!(TinyLlmExecutor::alloc_tokens_for(64, i32::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn backend_ids_are_unique_until_successful_release() {
+        let mut slots = SequenceSlots::default();
+        let high = (1 << 32) + 7;
+        let first = slots.get_or_allocate(7, 64, |_| 0).unwrap();
+        let second = slots.get_or_allocate(high, 96, |_| 0).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            slots
+                .get_or_allocate(high, 128, |_| unreachable!())
+                .unwrap(),
+            second
+        );
+        assert_eq!(slots.active[&high].capacity, 96);
+
+        slots.release(7, |_| -1);
+        assert_eq!(slots.active[&7].id, first);
+        slots.release(7, |id| {
+            assert_eq!(id, first);
+            0
+        });
+        slots.release(7, |_| unreachable!());
+        assert!(slots.get_or_allocate(8, 64, |_| -1).is_err());
+        assert!(!slots.active.contains_key(&8));
+        for sid in (u64::MAX - 128)..u64::MAX {
+            assert_eq!(slots.get_or_allocate(sid, 64, |_| 0).unwrap(), first);
+            slots.release(sid, |_| 0);
+        }
+        assert_eq!(slots.active[&high].id, second);
     }
 
     #[test]
     fn test_decode_budget_overrun_condition() {
-        // execute 的越界判定：context_len + 1 > capacity 即返回明确错误。
-        // 用分配公式构造容量，验证边界（capacity-1 不越界，capacity 处越界）。
-        let reserve = DEFAULT_DECODE_RESERVE;
-        let context_len = 100usize;
-        let capacity = TinyLlmExecutor::alloc_tokens_for(context_len, reserve);
+        let allocated = HashMap::from([
+            (
+                0,
+                Allocation {
+                    id: 0,
+                    capacity: 64,
+                },
+            ),
+            (
+                1 << 32,
+                Allocation {
+                    id: 1,
+                    capacity: 64,
+                },
+            ),
+        ]);
+        let batch = ExecutionBatch {
+            seq_ids: vec![0, 1 << 32],
+            is_prefill: vec![false, false],
+            input_tokens: vec![37, 38],
+            positions: vec![63, 64],
+            context_lens: vec![64, 65],
+            seq_lens: vec![1, 1],
+            block_tables: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7, 8]],
+        };
+        assert_eq!(
+            viable_rows(&batch, false, 2, &allocated).unwrap(),
+            [true, false]
+        );
+        assert_eq!(
+            viable_rows(&batch, true, 2, &allocated).unwrap(),
+            [true, true]
+        );
+    }
 
-        // 恰好留在预留内：context 增长到 context+reserve-1 仍合法
-        let ctx_at_edge = context_len + reserve as usize - 1;
-        assert!((ctx_at_edge as i32) < capacity, "预留边界内不应越界");
-
-        // 下一 token 即越界：context = context+reserve
-        let ctx_over = context_len + reserve as usize;
-        assert!(ctx_over as i32 + 1 > capacity, "超出预留时应判定越界");
+    #[test]
+    fn invalid_decode_excludes_only_its_own_row() {
+        let mut batch = ExecutionBatch {
+            seq_ids: vec![1, 2],
+            is_prefill: vec![false, true],
+            input_tokens: vec![67, 68, 42],
+            positions: vec![1, 2, 0],
+            context_lens: vec![3, 1],
+            seq_lens: vec![2, 1],
+            block_tables: vec![vec![5], vec![7]],
+        };
+        for paged in [true, false] {
+            assert_eq!(
+                viable_rows(&batch, paged, 2, &HashMap::new()).unwrap(),
+                [false, true]
+            );
+        }
+        batch.context_lens.pop();
+        assert!(viable_rows(&batch, true, 2, &HashMap::new()).is_err());
     }
 
     #[test]

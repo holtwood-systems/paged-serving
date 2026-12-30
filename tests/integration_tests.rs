@@ -619,6 +619,61 @@ fn test_malformed_backend_output_fails_request_and_terminates() {
     );
 }
 
+#[test]
+fn test_kv_boundary_uses_only_consumed_tokens() {
+    for (block_size, blocks) in [(4, 1), (2, 2), (1, 4)] {
+        let config = EngineConfig {
+            block_size,
+            max_num_blocks: blocks,
+            memory_threshold: 1.0,
+            ..create_test_config()
+        };
+        let mut engine = InferenceEngine::with_components(
+            config.clone(),
+            Box::new(SimpleTokenizer::without_special_tokens()),
+            Scheduler::new(config),
+            Box::new(ConstantTokenExecutor { token: 37 }),
+        )
+        .unwrap();
+
+        for (prompt, max_tokens, stop, success) in [
+            ("1234", 1, vec![], true),
+            ("123", 2, vec![], true),
+            ("1", 4, vec![], true),
+            ("1234", 2, vec![], false),
+            ("1234", 2, vec!["A".to_string()], true),
+        ] {
+            let params = GenerationParams {
+                max_tokens,
+                stop,
+                ..Default::default()
+            };
+            engine.submit_request(prompt, params).unwrap();
+            let mut completed = Vec::new();
+            for _ in 0..max_tokens {
+                completed.extend(engine.step().unwrap());
+                if !engine.has_pending_work() {
+                    break;
+                }
+            }
+            assert_eq!(
+                completed.len(),
+                1,
+                "block_size={block_size}, prompt={prompt}, max_tokens={max_tokens}"
+            );
+            assert_eq!(completed[0].success, success);
+            if !success {
+                assert!(completed[0]
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Failed to allocate KV block"));
+            }
+            assert_eq!(engine.memory_utilization(), 0.0);
+        }
+    }
+}
+
 /// 调度器内存水位线 + decode 增长预留：
 /// 64 个请求、每个 prompt 正好 1 个 block、64 块池、threshold=0.9 时，
 /// 第一步只能启动 32 个 prefill（util=0.5），后续 decode 增长有预留，

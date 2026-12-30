@@ -19,9 +19,9 @@
 use paged_serving::gpu_executor::ExecutorCapabilities;
 use paged_serving::test_utils::create_test_config;
 use paged_serving::{
-    CancellationReason, CompletedRequest, EngineConfig, EngineError, ExecutionBatch,
+    BlockIdx, CancellationReason, CompletedRequest, EngineConfig, EngineError, ExecutionBatch,
     ExecutionOutput, GPUExecutorTrait, GenerationParams, InferenceEngine, RequestId, Scheduler,
-    SimpleTokenizer, TinyLlmExecutor,
+    SeqId, SimpleTokenizer, TinyLlmExecutor, TokenId,
 };
 
 fn model_path() -> String {
@@ -126,6 +126,73 @@ impl GPUExecutorTrait for WithheldRelease {
 
     fn capabilities(&self) -> ExecutorCapabilities {
         self.0.capabilities()
+    }
+}
+
+#[test]
+fn tiny_llm_backend_colliding_ids_keep_independent_kv() {
+    fn step(executor: &mut TinyLlmExecutor, batch: ExecutionBatch) -> Vec<TokenId> {
+        let output = executor.execute(&batch).unwrap();
+        assert_eq!(output.seq_ids, batch.seq_ids, "序列丢失或输出归属错误");
+        assert_eq!(output.next_tokens.len(), batch.num_sequences());
+        output.next_tokens
+    }
+
+    fn prefill(
+        executor: &mut TinyLlmExecutor,
+        rows: &[(SeqId, BlockIdx, &[TokenId])],
+    ) -> Vec<TokenId> {
+        let mut batch = ExecutionBatch::default();
+        for &(sid, block, prompt) in rows {
+            let len = prompt.len() as u32;
+            batch.seq_ids.push(sid);
+            batch.input_tokens.extend_from_slice(prompt);
+            batch.positions.extend(0..len);
+            batch.seq_lens.push(len);
+            batch.context_lens.push(len);
+            batch.is_prefill.push(true);
+            batch.block_tables.push(vec![block]);
+        }
+        step(executor, batch)
+    }
+
+    fn trace(executor: &mut TinyLlmExecutor, survivor: SeqId, peer: Option<SeqId>) -> Vec<TokenId> {
+        let prompt: &[TokenId] = &[11, 23, 37];
+        let mut rows = vec![(survivor, 0, prompt)];
+        if let Some(other) = peer {
+            rows.push((other, 1, &[41, 43, 47, 53, 59]));
+        }
+        let mut tokens = vec![prefill(executor, &rows)[0]];
+        if let Some(other) = peer {
+            executor.sequences_finished(&[other]);
+            // 新请求复用刚释放的物理块。存活行仍须保留自己的 KV 和位置。
+            let replacement = (2 << 32) | 7;
+            prefill(executor, &[(replacement, 1, &[67, 71])]);
+            executor.sequences_finished(&[replacement]);
+        }
+        for position in prompt.len() as u32..prompt.len() as u32 + 4 {
+            let batch = ExecutionBatch {
+                seq_ids: vec![survivor],
+                input_tokens: vec![*tokens.last().unwrap()],
+                positions: vec![position],
+                seq_lens: vec![1],
+                context_lens: vec![position + 1],
+                is_prefill: vec![false],
+                block_tables: vec![vec![0]],
+            };
+            tokens.extend(step(executor, batch));
+        }
+        executor.sequences_finished(&[survivor]);
+        tokens
+    }
+
+    let mut executor = TinyLlmExecutor::new(&model_path(), lifecycle_config()).unwrap();
+    let low = 7;
+    let high = (1 << 32) | low;
+    for (survivor, peer) in [(low, high), (high, low)] {
+        let isolated = trace(&mut executor, survivor, None);
+        let paired = trace(&mut executor, survivor, Some(peer));
+        assert_eq!(paired, isolated, "释放 {peer} 后序列 {survivor} 的结果改变");
     }
 }
 

@@ -1,0 +1,16 @@
+{
+  "version": "1.0",
+  "added_tokens": [
+    {"id": 2, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "decoder": {"type": "ByteFallback"},
+  "model": {
+    "type": "WordLevel",
+    "unk_token": "[UNK]",
+    "vocab": {
+      "[UNK]": 0, "A": 1, "<eos>": 2, "B": 3,
+      "<0xE4>": 4, "<0xB8>": 5, "<0xAD>": 6,
+      "<0xF0>": 7, "<0x9F>": 8, "<0x98>": 9, "<0x80>": 10
+    }
+  }
+}

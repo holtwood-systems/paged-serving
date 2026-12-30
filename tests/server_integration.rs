@@ -900,6 +900,164 @@ fn constant_engine(config: &EngineConfig, token: u32) -> InferenceEngine {
 }
 
 #[tokio::test]
+async fn test_stop_prefix_flush_fits_one_empty_queue_slot_per_candidate() {
+    for n in [1, 2] {
+        let config = EngineConfig {
+            event_channel_capacity: 1,
+            ..create_test_config()
+        };
+        let app = create_router_with_engine(config.clone(), constant_engine(&config, 37)).unwrap();
+        // 三个 A 在生成结束前都可能命中 AAAB，最后一步一次释放。
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "test-model", "prompt": "hi", "max_tokens": 3,
+                    "stop": "AAAB", "stream": true, "n": n
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("slow consumer"), "{body}");
+        assert_eq!(body.matches("data: [DONE]").count(), 1);
+        let mut texts = vec![String::new(); n];
+        for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if data == "[DONE]" {
+                break;
+            }
+            let payload: Value = serde_json::from_str(data).unwrap();
+            for choice in payload["choices"].as_array().unwrap() {
+                let index = choice["index"].as_u64().unwrap() as usize;
+                texts[index].push_str(choice["text"].as_str().unwrap());
+            }
+        }
+        assert_eq!(texts, vec!["AAA"; n]);
+    }
+}
+
+#[tokio::test]
+async fn test_byte_fallback_stream_matches_unary() {
+    use paged_serving::gpu_executor::ExecutorCapabilities;
+    use paged_serving::types::TokenLogprobs;
+    use paged_serving::{build_tokenizer, TokenizerConfig, TokenizerKind};
+
+    struct ByteExecutor;
+
+    impl GPUExecutorTrait for ByteExecutor {
+        fn capabilities(&self) -> ExecutorCapabilities {
+            ExecutorCapabilities {
+                logprobs: true,
+                ..ExecutorCapabilities::GREEDY_ONLY
+            }
+        }
+
+        fn execute(&mut self, batch: &ExecutionBatch) -> Result<ExecutionOutput, EngineError> {
+            // 一个 prompt token，随后依次输出 A、中（3 字节）、😀（4 字节）、B、EOS。
+            let tokens = [1, 4, 5, 6, 7, 8, 9, 10, 3, 2];
+            let mut out = ExecutionOutput::default();
+            for (&sid, &len) in batch.seq_ids.iter().zip(&batch.context_lens) {
+                let token = tokens[len as usize - 1];
+                let logprob = -(token as f32);
+                out.seq_ids.push(sid);
+                out.next_tokens.push(token);
+                out.logprobs.push(Some(TokenLogprobs {
+                    token,
+                    logprob,
+                    top_logprobs: vec![(token, logprob)],
+                }));
+            }
+            Ok(out)
+        }
+    }
+
+    let config = EngineConfig {
+        event_channel_capacity: 1,
+        tokenizer: TokenizerConfig {
+            kind: TokenizerKind::HuggingFace,
+            path: Some("tests/fixtures/byte_fallback.json".into()),
+        },
+        ..create_test_config()
+    };
+    let engine = InferenceEngine::with_components(
+        config.clone(),
+        build_tokenizer(&config).unwrap(),
+        Scheduler::new(config.clone()),
+        Box::new(ByteExecutor),
+    )
+    .unwrap();
+    let app = create_router_with_engine(config, engine).unwrap();
+    let offsets = [0, 1, 1, 1, 4, 4, 4, 4, 8, 9];
+    for (limit, stop, text, kept, reason) in [
+        (9, vec!["A中😀Bx", "B", "😀B"], "A中", 4, "stop"),
+        (9, vec!["A中😀Bx"], "A中😀B", 9, "length"),
+        (10, vec!["A中😀Bx"], "A中😀B", 10, "stop"),
+    ] {
+        let request = |stream: bool| {
+            Request::post("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model", "prompt": "A", "n": 2, "logprobs": 1,
+                        "max_tokens": limit, "stop": stop, "stream": stream
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let unary = app.clone().oneshot(request(false)).await.unwrap();
+        assert_eq!(unary.status(), StatusCode::OK);
+        let body = to_bytes(unary.into_body(), usize::MAX).await.unwrap();
+        let expected: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(expected["usage"]["completion_tokens"], 2 * kept);
+
+        let sse = app.clone().oneshot(request(true)).await.unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        let body = to_bytes(sse.into_body(), usize::MAX).await.unwrap();
+        let mut events = std::str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect::<Vec<_>>();
+        assert_eq!(events.pop(), Some("[DONE]"));
+        let terminal: Value = serde_json::from_str(events.pop().unwrap()).unwrap();
+        assert_eq!(terminal["usage"], expected["usage"]);
+        assert_eq!(terminal["choices"].as_array().unwrap().len(), 2);
+        assert_eq!(events.len(), 2);
+        let mut seen = [false; 2];
+        for event in events {
+            let chunk: Value = serde_json::from_str(event).unwrap();
+            for choice in chunk["choices"].as_array().unwrap() {
+                assert!(choice["finish_reason"].is_null());
+                if choice["logprobs"].is_null() {
+                    assert_eq!(choice["text"], "");
+                    continue;
+                }
+                // 前缀一直匹配到终态，每个候选只需一个队列槽。
+                let i = choice["index"].as_u64().unwrap() as usize;
+                assert!(!seen[i]);
+                seen[i] = true;
+                let reference = &expected["choices"][i];
+                assert_eq!(reference["index"], i);
+                assert_eq!(terminal["choices"][i]["index"], i);
+                assert_eq!(choice["text"], text);
+                assert_eq!(choice["text"], reference["text"]);
+                assert_eq!(choice["logprobs"]["text_offset"], json!(offsets[..kept]));
+                assert_eq!(choice["logprobs"], reference["logprobs"]);
+                assert_eq!(reference["finish_reason"], reason);
+                assert_eq!(terminal["choices"][i]["finish_reason"], reason);
+            }
+        }
+        assert_eq!(seen, [true, true]);
+    }
+}
+
+#[tokio::test]
 async fn test_slow_sse_has_error_terminal_even_with_full_mailbox() {
     let config = EngineConfig {
         event_channel_capacity: 1,
@@ -1571,8 +1729,12 @@ async fn test_completions_honors_stop_sequences() {
 
 #[tokio::test]
 async fn test_streaming_honors_stop_sequences() {
-    // PSERV-105：流式下 stop 命中后不再推送新内容，终止 chunk 报 "stop"；
-    // 拼接文本 == 非流式文本（单字符 stop 序列保证无跨 token 前缀残留）。
+    check_streaming_stop("B", "AA").await;
+    check_streaming_stop("AB", "A").await;
+    check_streaming_stop("AAB", "").await;
+}
+
+async fn check_streaming_stop(stop: &str, expected: &str) {
     let config = create_test_config();
     let make_app = || {
         let engine = InferenceEngine::with_components(
@@ -1598,7 +1760,7 @@ async fn test_streaming_honors_stop_sequences() {
                         "model": "test-model",
                         "prompt": "hi",
                         "max_tokens": 10,
-                        "stop": "B",
+                        "stop": stop,
                         "stream": true
                     })
                     .to_string(),
@@ -1648,7 +1810,7 @@ async fn test_streaming_honors_stop_sequences() {
                         "model": "test-model",
                         "prompt": "hi",
                         "max_tokens": 10,
-                        "stop": "B"
+                        "stop": stop
                     })
                     .to_string(),
                 ))
@@ -1662,8 +1824,7 @@ async fn test_streaming_honors_stop_sequences() {
     let json: Value = serde_json::from_slice(&body).unwrap();
     let unary_text = json["choices"][0]["text"].as_str().unwrap();
 
-    // 生成 A, A, B，stop="B" 命中 → 移除 B，保留 "AA"
-    assert_eq!(streamed_text, "AA");
+    assert_eq!(streamed_text, expected);
     assert_eq!(streamed_text, unary_text);
 }
 
@@ -2527,6 +2688,7 @@ async fn test_holdback_decoder_stop_revealed_on_max_tokens_finish() {
                 (text, reason)
             } else {
                 let json: Value = serde_json::from_slice(&body).unwrap();
+                eprintln!("HOLDBACK-DEBUG unary body: {json}");
                 (
                     json["choices"][0]["text"].as_str().unwrap().to_string(),
                     Some(
@@ -2542,6 +2704,7 @@ async fn test_holdback_decoder_stop_revealed_on_max_tokens_finish() {
 
     let (streamed, sreason) = run(true).await;
     let (unary, ureason) = run(false).await;
+    eprintln!("HOLDBACK-DEBUG streamed={streamed:?} unary={unary:?}");
     assert_eq!(unary, "ab");
     assert_eq!(streamed, unary);
     assert_eq!(sreason.as_deref(), Some("stop"));

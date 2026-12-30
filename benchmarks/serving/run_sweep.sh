@@ -28,6 +28,7 @@
 #   --backend-quant <name>  后端量化口径，如 W8A16/Q4_K_M/FP16
 #   --engine-dir <dir>      被测引擎 git 目录（记录 commit；默认仓库根目录）
 #   --cuda-archs <list>     构建 CUDA arch 口径（仅写 metadata）
+#   --gpu-uuid <uuid>       用指定设备采集硬件信息，不改变服务端设备选择
 #   --results-dir <dir>     指定实验根目录；默认 results/<date>-<gpu>
 #   --allow-dirty           放行 dirty worktree（metadata 记录 dirty:true）
 #   --tiny-llm-dir <dir>    tiny-llm 仓库目录（默认 ../../../tiny-llm）
@@ -40,7 +41,7 @@ cd "$(dirname "$0")"
 BASE_URL="" ENGINE="" MODES="closed" CONCS="1 2 4 8" RATES="0.5 1.0 2.0" POISSON_SEED=20260904
 DATASETS="work" REQUESTS=64 WARMUP=30 MAX_TOKENS=128 REPEATS=3
 API_MODEL="paged-serving" TOKENIZER="" MODEL_PATH="" MODEL_SHA256="" BACKEND_QUANT="unspecified"
-ENGINE_DIR="../.." CUDA_ARCHS="unspecified" RESULTS_DIR=""
+ENGINE_DIR="../.." CUDA_ARCHS="unspecified" RESULTS_DIR="" GPU_UUID=""
 ENGINE_DIR_SET=0 ALLOW_DIRTY=0 TINY_LLM_DIR="../../../tiny-llm"
 SERVER_ENV=()
 
@@ -64,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --backend-quant) BACKEND_QUANT="$2"; shift 2;;
     --engine-dir) ENGINE_DIR="$2"; ENGINE_DIR_SET=1; shift 2;;
     --cuda-archs) CUDA_ARCHS="$2"; shift 2;;
+    --gpu-uuid) GPU_UUID="$2"; shift 2;;
     --results-dir) RESULTS_DIR="$2"; shift 2;;
     --allow-dirty) ALLOW_DIRTY=1; shift;;
     --tiny-llm-dir) TINY_LLM_DIR="$2"; shift 2;;
@@ -131,7 +133,14 @@ fi
 
 # ---------- 结果目录与 metadata ----------
 DATE=$(date +%F)
-GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)
+gpu_field() {
+  if [[ -n "$GPU_UUID" ]]; then
+    nvidia-smi --id="$GPU_UUID" --query-gpu="$1" --format=csv,noheader
+  else
+    nvidia-smi --query-gpu="$1" --format=csv,noheader 2>/dev/null | head -1 || true
+  fi
+}
+GPU_NAME=$(gpu_field name)
 if [[ -z "$GPU_NAME" ]]; then GPU_NAME="n/a"; GPU_SLUG="cpu";
 else GPU_SLUG=$(printf '%s' "$GPU_NAME" | tr ' ' '-' | tr -cd '[:alnum:]-_'); fi
 OUTDIR=${RESULTS_DIR:-"results/${DATE}-${GPU_SLUG}"}
@@ -140,11 +149,11 @@ mkdir -p "$OUTDIR"
 PAGED_SERVING_COMMIT=$(git rev-parse HEAD)
 TINYLLM_COMMIT=$(git -C "$TINY_LLM_DIR" rev-parse HEAD 2>/dev/null || echo "unavailable")
 ENGINE_COMMIT=$(git -C "$ENGINE_DIR" rev-parse HEAD 2>/dev/null || echo "unavailable")
-DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || echo "n/a")
-VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader 2>/dev/null | head -1 || echo "n/a")
+DRIVER=$(gpu_field driver_version)
+VRAM=$(gpu_field memory.total)
 CUDA_TOOLKIT=$(nvcc --version 2>/dev/null | tail -1 || echo "n/a")
 
-python3 - "$OUTDIR/metadata.json" "$DATE" "$GPU_NAME" "$VRAM" "$DRIVER" \
+python3 - "$OUTDIR/metadata.json" "$DATE" "$GPU_NAME" "${VRAM:-n/a}" "${DRIVER:-n/a}" "$GPU_UUID" \
   "$CUDA_TOOLKIT" "$PAGED_SERVING_COMMIT" "$TINYLLM_COMMIT" "$DIRTY" "$PAGED_SERVING_DIRTY" \
   "$TINYLLM_DIRTY" "$CUDA_ARCHS" <<'PY'
 import json
@@ -152,7 +161,7 @@ import sys
 from pathlib import Path
 
 (
-    path, date, gpu, vram, driver, cuda_toolkit, paged_serving_commit,
+    path, date, gpu, vram, driver, gpu_uuid, cuda_toolkit, paged_serving_commit,
     tiny_commit, dirty, paged_serving_dirty, tiny_dirty, cuda_archs,
 ) = sys.argv[1:]
 metadata = {
@@ -169,6 +178,8 @@ metadata = {
     },
     "build": {"profile": "release", "cuda_archs": cuda_archs},
 }
+if gpu_uuid:
+    metadata["hardware"]["gpu_uuid"] = gpu_uuid
 Path(path).write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
 PY
 echo "metadata -> $OUTDIR/metadata.json"

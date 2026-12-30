@@ -8,6 +8,10 @@ Status: implemented
 
 ## Decision
 
+[停止词前缀暂存](../bug-fix/2026-12-29-streaming-stop-prefix.md)可能在同一步
+释放多段文本。每个候选在每步至多入队一个文本事件，避免在一次不可分割的
+派发过程中把客户端误判为慢消费者。
+
 复用 PR #23（head `25811e35c2d978f39efd6eb9731dc6fadc9c8a25`）的 `RequestGuard`、watch 取消与 shutdown 入口，在独立整改分支集成，不合并或改动该 PR。
 
 - 每候选文本 mailbox 容量由 `EngineConfig.event_channel_capacity` 指定，默认 64，零容量拒绝；旧 JSON 缺省该字段仍可读取。Rust 全字段 struct literal 需要补新字段，无 C ABI 变化。

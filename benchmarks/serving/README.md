@@ -23,6 +23,7 @@ benchmarks/serving/
 ├── test_audit_provenance.py # provenance 门禁的正/负夹具
 ├── dev13_ab.sh            # batch decode A/B：显式环境 + 受控启动 + provenance
 ├── dev13_summary.py       # dev13 结果根汇总：ab_summary.csv + Markdown 对比表
+├── audit_dev13_pair.py    # 只读检查 graph-scalar / graph-batch 的正反两轮
 ├── dev13_provenance.py    # dev13_ab.sh 的单臂 provenance 生成器
 ├── RESULT_REPORT_TEMPLATE.md # 人工结论、限制与复现命令模板
 └── results/<date>-<gpu>/  # 原始请求 + run summary + 环境/模型 metadata + 图表
@@ -172,6 +173,10 @@ ARMS="graph-scalar graph-batch" ./dev13_ab.sh ...
 
 默认 dirty 检查拒绝未提交 worktree；`ALLOW_DIRTY=1` 只用于探索，生成包的
 provenance `status` 为 `unverified`，不能包装成正式证据。
+
+显式设置空白 `ARMS` 或重复指定同一臂会在启动前失败。
+单轮用 `python3 dev13_summary.py "$out"` 更新该结果根的 `ab_summary.csv`。
+正反两轮正式包的只读检查见[S3 复测和停止条件](../../ROADMAP.md#s3-复测和停止条件)。
 
 ## 结果索引
 

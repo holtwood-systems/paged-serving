@@ -1,10 +1,14 @@
 use super::admission::{
-    admit_submission, cancel_flagged, engine_loop, request_event_channel, Admission, AppState,
-    HttpRequestOutcome, InflightGuard, RequestEvent, RequestEvents, RequestGuard, ServerMetrics,
-    SharedEngineMetrics, Submission, Waiter, SUBMISSION_QUEUE_CAPACITY,
+    admit_submission, cancel_flagged, delivery_events, engine_loop, request_event_channel,
+    Admission, AppState, HttpRequestOutcome, InflightGuard, RequestEvent, RequestEvents,
+    RequestGuard, ServerMetrics, SharedEngineMetrics, Submission, Waiter,
+    SUBMISSION_QUEUE_CAPACITY,
 };
 use super::http_api::generation_params;
-use super::openai_types::{ApiError, ChatCompletionRequest, ChatMessage, CompletionRequest};
+use super::openai_types::{
+    logprobs_output, logprobs_output_at, ApiError, ChatCompletionRequest, ChatMessage,
+    CompletionRequest,
+};
 use super::sse::{stream_response, stream_response_multi, StreamContext, StreamKind};
 use super::templates::{build_chat_prompt, qwen2_chat_prompt};
 use crate::config::{EngineConfig, TokenizerKind};
@@ -123,6 +127,60 @@ use tokio::time::timeout;
 
 const TEST_TOKEN: crate::types::TokenId = 37; // 'A'
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[test]
+fn logprob_offsets_include_wordpiece_spaces_and_delayed_characters() {
+    let path = crate::test_utils::write_test_tokenizer_json();
+    let tokenizer = crate::HuggingFaceTokenizer::from_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let lp = |token| crate::types::TokenLogprobs {
+        token,
+        logprob: -0.5,
+        top_logprobs: vec![],
+    };
+    let out = logprobs_output(&[lp(1), lp(2), lp(1)], &tokenizer, 0);
+    // hello world hello
+    assert_eq!(out.text_offset, [0, 5, 11]);
+
+    let mut events = delivery_events(vec![
+        (1, String::new(), Some(lp(1))),
+        (1, "😀".into(), Some(lp(2))),
+        (1, "A".into(), Some(lp(1))),
+    ]);
+    let Some((1, RequestEvent::Chunk(text, logprobs))) = events.next() else {
+        panic!("missing grouped event");
+    };
+    assert_eq!(text, "😀A");
+    let out = logprobs_output_at(&logprobs, &tokenizer, 0, 3);
+    assert_eq!(out.text_offset, [3, 3, 7]);
+}
+
+#[test]
+fn delivery_groups_only_one_requests_consecutive_logprobs() {
+    let lp = |token| {
+        Some(crate::types::TokenLogprobs {
+            token,
+            logprob: -0.5,
+            top_logprobs: Vec::new(),
+        })
+    };
+    let mut events = delivery_events(vec![
+        (1, "A".into(), lp(37)),
+        (1, "B".into(), lp(38)),
+        (2, "C".into(), None),
+    ]);
+    let Some((1, RequestEvent::Chunk(text, logprobs))) = events.next() else {
+        panic!("missing first event");
+    };
+    assert_eq!(text, "AB");
+    let out = logprobs_output_at(&logprobs, &SimpleTokenizer::new(), 0, 3);
+    assert_eq!(out.tokens, ["A", "B"]);
+    assert_eq!(out.text_offset, [3, 4]);
+    assert!(
+        matches!(events.next(), Some((2, RequestEvent::Chunk(text, lp))) if text == "C" && lp.is_empty())
+    );
+    assert!(events.next().is_none());
+}
 
 #[derive(Default)]
 struct ProbeState {

@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   逐序列状态，只把 `TLLM_SEQ_OK` 的序列写入 `ExecutionOutput`。
 
 ### Added
+- 2026-12-30 新增双候选 SSE 与非流式差分。固定小词表和容量为 1 的事件队列，覆盖跨 token 的中文、emoji、停止词、EOS、用量和概率偏移。
+- 2026-12-30 新增小 KV 池调度属性测试，按步验证块互斥、实际预算、终态归属与资源回收。复测命令和真实后端验收顺序见 [ROADMAP.md](ROADMAP.md)。
 - 2026-12-01：RTX 4090 attention K-row vec8 serving 配对证据包（tiny-llm `eea295c` vs 直接父提交 `b16ccfd`，graph-batch closed c1/2/4/8）：TPOT p50 c1–c8 −1.7%至−2.9%，output throughput c1–c4 +1.3%至+1.4%；c8 throughput 受 TTFT/排队波动影响未分辨；vec8→base→vec8 前后夹逼下 TPOT 复现稳定。24/24 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-krow-vec8/report.md`。
 - 2026-11-30：RTX 4090 permuted vec4 serving 复测证据包（tiny-llm 37ccdd8 两轮 w8a16 GEMM 优化 vs baseline 8766e49）：graph-batch 吞吐 c1 +18.3%、c2 +10.3%、c4 +16.1%、c8 +4.9%，TPOT p50 c1 −20.9%、c4 −26.7%、c8 −10.6%，与 FFI 静态预测方向幅度一致；48/48 run 100% 成功零错误。见 `benchmarks/serving/results/2026-11-30-RTX4090-permuted-dev13/report.md`。
 
@@ -71,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block pool + `max_seq_len`。
 
 ### Fixed
+- 2026-12-30 DEV-13/14 启动服务时保留 `CUDA_VISIBLE_DEVICES` 和 `CUDA_DEVICE_ORDER`。
+  多卡环境按服务 PID 查询 GPU UUID，同一轮各臂必须使用同一设备。按 UUID
+  采集硬件信息和显存占用，无法唯一确认时中止测量并保留临时结果。
 - 2026-11-29 DEV-13/14 serving A/B 测量契约：四个臂显式固定
   `TLLM_BATCH_DECODE` 与 `TLLM_FFI_CUDA_GRAPHS`，CUDA arch 改为自动检测或
   参数化（不再硬编码 120）；服务器改用 `env -i` 受控环境启动，显式环境写入

@@ -230,6 +230,15 @@ def build_provenance(args):
         "build": {"cuda_archs": args.cuda_archs},
         "notes": notes,
     }
+    if "gpu_uuid" in metadata["hardware"]:
+        provenance["hardware"]["gpu_uuid"] = metadata["hardware"]["gpu_uuid"]
+    if args.sweep_inputs:
+        loadgen, dataset = args.sweep_inputs
+        provenance["inputs_sha256"] = {
+            "server": sha256_file(Path(args.server)),
+            "loadgen": sha256_file(loadgen),
+            "dataset": sha256_file(dataset),
+        }
     return provenance
 
 
@@ -242,6 +251,8 @@ def main(argv=None):
     parser.add_argument("--tokenizer", required=True)
     parser.add_argument("--server-log", default="server.log")
     parser.add_argument("--server", required=True)
+    parser.add_argument("--sweep-inputs", type=Path, nargs=2, metavar=("LOADGEN", "DATASET"),
+                        help="将服务程序、压测程序和数据集哈希写入结果")
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--cuda-archs", required=True)
     parser.add_argument("--backend-quant", default="W8A16")

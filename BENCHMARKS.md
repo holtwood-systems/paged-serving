@@ -58,6 +58,7 @@ python3 benchmarks/serving/audit_provenance.py --expect-valid <results-dir>
 |---|---|---|
 | vLLM 0.10.2 + Qwen2.5-32B-AWQ 消融矩阵（CUDA Graph / prefix caching / chunked prefill / FP8 KV / TP2） | **实验进行中**，数据未出 | 表格与结论留空；跑完并审计后回填，绑定 commit / 模型 SHA / 硬件 / 负载参数 |
 | paged-serving ↔ llama-server ↔ vLLM 同负载三后端对照 | 计划中（见 ROADMAP 阶段 3） | 未开始 |
+| 当前修复后的批量 decode 复测 | [S1 至 S3](ROADMAP.md) 待执行 | 已有[历史四臂结果](benchmarks/serving/results/2026-11-29-RTX4090-current-dev13/report.md)，新一轮需核对实际分桶和逐请求指标 |
 
 ## 已知边界（引用数字前必读）
 
@@ -71,3 +72,4 @@ python3 benchmarks/serving/audit_provenance.py --expect-valid <results-dir>
 - 2026-11-05 的 c1 吞吐平台属于 batch decode 前的 scalar 代码代际；2026-11-29 以后的
   batch/direct/split-KV 证据来自新代码代际。两者可用于机制对照，但不能拼接成一条无条件的
   优化曲线；当前批量收益仍限于已归档的 closed-loop、单模型、单硬件和 work 数据集。
+  评估扩展性需在同一构建上切换批量开关，不能直接用两次历史采集的差值。

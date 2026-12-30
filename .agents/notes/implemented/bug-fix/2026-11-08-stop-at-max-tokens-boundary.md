@@ -4,7 +4,7 @@ Status: implemented
 
 ## Problem
 
-`InferenceEngine::step_events` 先调用 `scheduler.update_sequences`，再调用
+原实现中，`InferenceEngine::step_events` 先调用 `scheduler.update_sequences`，再调用
 `apply_stop_sequences`：
 
 ```rust
@@ -32,8 +32,8 @@ self.apply_stop_sequences(&generated);
 1. `Scheduler::complete_by_stop_sequence` 在活动序列中找不到时，再查
    `completed_requests`；命中则就地截断 `output_tokens` / `logprobs` 并置
    `stop_sequence_hit = true`，返回 `true`（KV 已释放，不重复完成）。
-2. 引擎仅在 `complete_by_stop_sequence` 返回 `true` 时删除 decoder；
-   未找到请求时保持现有生命周期，交给 `collect_completed_requests` 统一回收。
+2. 引擎在交付前处理[停止词缓冲](2026-12-29-streaming-stop-prefix.md)，
+   解码器与缓冲由 `collect_completed_requests` 统一回收。
 3. 新增 `test_stop_sequence_hit_on_max_tokens_boundary_truncates`：
    `max_tokens=2`、输出 `A, B`、`stop="AB"`，断言输出为空、
    `finish_reason=Stop`。
@@ -53,8 +53,7 @@ self.apply_stop_sequences(&generated);
 
 - stop 与 max_tokens 重叠时，非流式与流式都返回截断后的文本和
   `finish_reason=stop`。
-- `complete_by_stop_sequence` 的返回值成为 decoder 生命周期的判据；
-  未找到请求时不再静默丢弃 decoder。
+- 同一步的解码错误也会修正尚未派发的成功终态。取消和失败原因保持原样。
 - 未改变 `max_tokens` 的计数语义：到达上限仍会完成请求，只是输出被截断。
 
 ## Verification

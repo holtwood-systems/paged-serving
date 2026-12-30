@@ -72,7 +72,7 @@ def fixture_summary(records, config, wall):
     }
 
 
-class ResultSemanticsTests(unittest.TestCase):
+class ResultFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="serving-result-test-")
         self.addCleanup(self.temp.cleanup)
@@ -137,6 +137,8 @@ class ResultSemanticsTests(unittest.TestCase):
         for name in ("one.png", "two.png"):
             (self.root / name).write_bytes(b"fixture presence check, not an actual plot")
 
+
+class ResultSemanticsTests(ResultFixture):
     def test_success_failure_partial_tokens_and_samples(self):
         _, _, summary, _ = self.add_run()
         self.assertEqual(summary["completion_tokens"]["total"], 3)

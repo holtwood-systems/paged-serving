@@ -520,7 +520,7 @@ fn test_has_prefill_budget_false_when_only_one_block_left_and_candidate_needs_de
     assert_eq!(scheduler.kv_cache.get_memory_stats().free_blocks, 1);
 
     // 候选需要 1 块且其下一步需要 decode 增长：必须拒绝（水位线与预留都不过）。
-    assert!(!scheduler.has_prefill_budget(1, 16));
+    assert!(!scheduler.has_prefill_budget(1, &create_test_request(1, 16)));
 }
 
 #[test]
@@ -617,6 +617,104 @@ mod property_tests {
     use crate::test_utils::{create_test_config_with_limits, create_test_request_with_params};
     use proptest::prelude::*;
     use std::collections::HashSet;
+
+    use std::collections::BTreeMap;
+
+    proptest! {
+        // 小池内混合不同长度的请求，覆盖正常结束、提前 EOS、取消和预算不足。
+        #[test]
+        fn prop_tight_kv_pool(
+            block_shift in 0u32..=4,
+            blocks in 1u32..=32,
+            batch_size in 1u32..=8,
+            token_budget in 1u32..=80,
+            watermark in 1u32..=10,
+            requests in prop::collection::vec((1usize..=60, 1u32..=16, 1u32..=20), 1..=24),
+            cancellations in prop::collection::vec(0u64..36, 0..=24),
+        ) {
+            let config = EngineConfig {
+                block_size: 1 << block_shift,
+                memory_threshold: watermark as f32 / 10.0,
+                ..create_test_config_with_limits(batch_size, token_budget, blocks)
+            };
+            let mut scheduler = Scheduler::new(config.clone());
+            let mut live = BTreeMap::new();
+            let mut max_steps = 0;
+            for (id, (prompt, limit, eos_at)) in requests.into_iter().enumerate() {
+                let request = create_test_request_with_params(id as u64, prompt, limit);
+                let sid = scheduler.add_request(request).unwrap();
+                prop_assert!(live.insert(sid, (id as u64, eos_at, 0)).is_none());
+                max_steps += limit as usize;
+            }
+
+            // 每轮至少生成一个 token 或终止一个请求，串行生成全部 token 是步数上界。
+            for step in 0..max_steps {
+                if !scheduler.has_pending_work() {
+                    break;
+                }
+                if let Some(&id) = cancellations.get(step) {
+                    scheduler.cancel_by_request_id(id);
+                }
+                let batch = scheduler.schedule();
+                prop_assert!(batch.total_tokens <= token_budget);
+                prop_assert!(batch.num_sequences() <= batch_size as usize);
+                let mut tokens = batch.decode_sequences.len();
+                for row in &batch.prefill_sequences {
+                    tokens += row.input_tokens.len();
+                    prop_assert_eq!(row.context_len as usize, row.input_tokens.len());
+                    prop_assert_eq!(row.block_table.len() as u32, row.context_len.div_ceil(config.block_size));
+                }
+                prop_assert_eq!(tokens, batch.total_tokens as usize);
+                for row in &batch.decode_sequences {
+                    prop_assert_eq!(row.position, row.context_len.checked_sub(1));
+                    prop_assert_eq!(row.block_table.len() as u32, row.context_len.div_ceil(config.block_size));
+                }
+
+                let mut owned = HashSet::new();
+                for seq in scheduler.prefill_sequences.values().chain(scheduler.decode_sequences.values()) {
+                    for block in &seq.logical_blocks {
+                        prop_assert!(block.block_idx < blocks && owned.insert(block.block_idx));
+                    }
+                }
+                let stats = scheduler.kv_cache.get_memory_stats();
+                prop_assert_eq!(stats.used_blocks as usize, owned.len());
+                prop_assert_eq!(stats.used_blocks + stats.free_blocks, blocks);
+
+                let mut result = ExecutionOutput::default();
+                for sid in batch.seq_ids() {
+                    let (_, eos_at, count) = live.get_mut(&sid).unwrap();
+                    *count += 1;
+                    result.seq_ids.push(sid);
+                    result.next_tokens.push(if *count == *eos_at { 2 } else { 77 });
+                }
+                scheduler.update_sequences(&result, 2);
+                let finished = scheduler.take_completed_with_seq_ids();
+                prop_assert!(!batch.is_empty() || !finished.is_empty());
+                for (sid, request) in finished {
+                    let (id, eos_at, count) = live.remove(&sid).unwrap();
+                    prop_assert_eq!(id, request.id);
+                    prop_assert_eq!(count as usize, request.output_tokens.len());
+                    match &request.state {
+                        RequestState::Completed => prop_assert_eq!(count, eos_at.min(request.params.max_tokens)),
+                        RequestState::Cancelled(_) => prop_assert_eq!(cancellations.get(step), Some(&id)),
+                        RequestState::Failed(_) if count == 0 => {
+                            let prompt = request.input_tokens.len() as u32;
+                            let usable = (blocks as f32 * config.memory_threshold) as u32;
+                            prop_assert!(prompt > token_budget || prompt.div_ceil(config.block_size) > usable);
+                        }
+                        RequestState::Failed(reason) => {
+                            prop_assert!(reason.starts_with("Failed to allocate KV block"));
+                            prop_assert_eq!((request.total_tokens() - 1) % config.block_size as usize, 0);
+                        }
+                        _ => prop_assert!(false, "non-terminal request in completion queue"),
+                    }
+                }
+            }
+            prop_assert!(live.is_empty());
+            prop_assert!(!scheduler.has_pending_work());
+            prop_assert_eq!(scheduler.kv_cache.get_memory_stats().free_blocks, blocks);
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
